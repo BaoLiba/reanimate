@@ -7,8 +7,9 @@ import { spawnSync } from "node:child_process";
 export const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 
 export function ffmpegPath(): string {
-  const p = join(SCRIPTS_DIR, "node_modules", "ffmpeg-static", "ffmpeg");
-  if (!existsSync(p)) throw new Error(`ffmpeg not installed, run ${join(SCRIPTS_DIR, "setup.sh")}`);
+  const bin = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
+  const p = join(SCRIPTS_DIR, "node_modules", "ffmpeg-static", bin);
+  if (!existsSync(p)) throw new Error(`ffmpeg missing at ${p}. Install the script dependencies and verify ffmpeg-static.`);
   return p;
 }
 

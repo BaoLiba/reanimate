@@ -1,5 +1,9 @@
 <h1 align="center">reanimate</h1>
 
+**BaoLiba fork** · [Antigravity 本地实施与验收](docs/ANTIGRAVITY.md) · [本地动画样例](docs/fixtures/motion.html)
+
+For this fork, clone the branch and work from `skills/reanimate/`. The upstream installation command below installs the original project.
+
 <p align="center"><b>Reverse-engineer animations you like. Build your own on top.</b><br>A Claude Code skill that works from a live site, a screen recording, an mp4, a gif or a Lottie file.</p>
 
 <p align="center">
