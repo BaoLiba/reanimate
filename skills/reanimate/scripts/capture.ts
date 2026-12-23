@@ -8,7 +8,7 @@ import { PNG } from "pngjs";
 import { join, basename } from "node:path";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, readdirSync, statSync, writeFileSync, rmSync, unlinkSync } from "node:fs";
-import { ensureDir, ffmpeg, num, pad, parseArgs, parseRect, parseSize, usage, writeJson, abs, SCRIPTS_DIR } from "./lib.ts";
+import { ensureDir, ffmpeg, formatBrowserLaunchError, num, pad, parseArgs, parseRect, parseSize, toPageUrl, usage, writeJson, abs, SCRIPTS_DIR } from "./lib.ts";
 import { writeGlArtifacts } from "./gl.ts";
 
 const HELP = `
@@ -97,8 +97,10 @@ const target: string | undefined = a.target || selector;
 const padPx = num(a.pad, 0);
 const wantVideo = !a["no-video"];
 const trackSelectors: string[] = (a.track ? String(a.track) : selector || "").split(",").map((s) => s.trim()).filter(Boolean);
-let url: string = String(a.url);
-if (!/^[a-z]+:/i.test(url)) url = "file://" + abs(url);
+const rawUrl: string = String(a.url).trim();
+const isLocalPath = /^[a-zA-Z]:[\\/]/.test(rawUrl) || !/^[a-z][a-z0-9+.-]*:/i.test(rawUrl);
+if (isLocalPath && !existsSync(abs(rawUrl))) throw new Error(`local file not found: ${abs(rawUrl)}`);
+const url: string = toPageUrl(rawUrl);
 
 const hoverAt = String(a["hover-at"] ?? "0.5,0.5").split(",").map(Number);
 const preHover: string | undefined = a["pre-hover"] ? String(a["pre-hover"]) : undefined;
@@ -336,7 +338,12 @@ if (gpuMode === "hardware") {
   else if (process.platform === "linux") launchArgs.push("--use-angle=vulkan", "--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan");
 }
 if (virtual) launchArgs.push("--disable-smooth-scrolling"); // wheel scrolling animates on the compositor's real clock otherwise
-const browser = await chromium.launch({ headless: !a.headed, args: launchArgs });
+let browser;
+try {
+  browser = await chromium.launch({ headless: !a.headed, args: launchArgs });
+} catch (err) {
+  throw formatBrowserLaunchError(err);
+}
 const context = await browser.newContext({
   viewport, deviceScaleFactor: scale,
   colorScheme: a["color-scheme"] || undefined,

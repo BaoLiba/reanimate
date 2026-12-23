@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { PNG } from "pngjs";
 import { comparisonRows } from "./sheet-range.ts";
 import { traceFilename } from "./gl.ts";
+import { toPageUrl, formatBrowserLaunchError } from "./lib.ts";
 // Run with Node 22.18+ after installing the script dependencies.
 
 function compare(t, startA, startB, args = []) {
@@ -82,4 +83,24 @@ test("trace output rejects path separators and nonportable filenames", () => {
   for (const name of ["a/b", "a\\b", "NUL.png", ".hidden", "a:b", "a.".repeat(140)]) {
     assert.throws(() => traceFilename(name), /Invalid GL/);
   }
+});
+
+test("toPageUrl preserves http/file URLs and encodes local paths with spaces and Chinese", () => {
+  assert.equal(toPageUrl("http://127.0.0.1:8765/motion.html?late=1"), "http://127.0.0.1:8765/motion.html?late=1");
+  assert.equal(toPageUrl("https://example.com/a"), "https://example.com/a");
+  assert.equal(toPageUrl("file:///tmp/a.html"), "file:///tmp/a.html");
+  const local = toPageUrl(join("docs", "测试 目录", "motion.html"));
+  assert.match(local, /^file:\/\//);
+  assert.ok(local.includes("%20"), "spaces must be percent-encoded");
+  assert.ok(local.includes("%E6%B5%8B%E8%AF%95"), "Chinese characters must be percent-encoded");
+  if (process.platform === "win32") {
+    const winAbs = toPageUrl("C:\\reanimate 测试\\motion.html");
+    assert.equal(winAbs, "file:///C:/reanimate%20%E6%B5%8B%E8%AF%95/motion.html");
+  }
+});
+
+test("formatBrowserLaunchError surfaces actionable setup instructions", () => {
+  const err = formatBrowserLaunchError(new Error("browserType.launch: Executable doesn't exist at /x/chrome"));
+  assert.match(err.message, /Playwright Chromium failed to launch/);
+  assert.match(err.message, /setup\.(ps1|sh)/);
 });

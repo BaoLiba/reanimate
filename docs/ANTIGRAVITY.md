@@ -76,12 +76,26 @@ Write-Output $root
 
 ## 验收记录
 
-| 项目 | 初始状态 | 后续应记录 |
+### 环境基线（Windows 原生实测）
+
+- OS：Windows 10 Pro 10.0.19045 (Build 19045)
+- Node：`v26.13.1`
+- Bun：`1.5.0`
+- Playwright：`1.64.1`（锁定于 `skills/reanimate/scripts/bun.lock`）
+- Chromium：`156.0.8078.4`（Playwright 真实启动与退出验证通过）
+- FFmpeg：`ffmpeg-static@5.3.0` 内置 `ffmpeg.exe` (`6.1.1-essentials_build-www.gyan.dev`)；系统 PATH 另有 `ffmpeg 9.0.2`
+- Python / OpenCV：`Python 3.13.17`，`cv2 5.0.0`，`numpy 2.4.4`
+- HyperFrames：`0.10.36`（本地 CLI，`hyperframes doctor` 全部必选项通过）
+
+### 阶段验收表
+
+| 项目 | 状态 | 实测结果与误差记录 |
 |---|---|---|
-| 合成 PNG 与纯函数回归 | Linux 下 11 项通过 | Windows 与锁定依赖下的结果 |
-| Windows 安装两次 | 待验证 | 版本、路径、耗时、退出码 |
-| 同输入及延迟样例 | 待验证 | 原始及对齐报告、帧数、对比图 |
-| Canvas / GL 输出 | 仅文件名函数已测试 | 真实采集及文件清单 |
-| OpenCV 与 HyperFrames | 待实施 | 误差与可编辑工程 |
+| 合成 PNG 与纯函数回归 | P0 通过 | Windows + Node `v26.13.1` + 锁定依赖：`node --test skills/reanimate/scripts/regression.test.mjs` **13/13 通过**（2.00 s），新增 Windows 盘符/空格/中文 `toPageUrl` 与浏览器缺失诊断测试 |
+| Windows 安装两次 | P0 通过 | `setup.ps1` 与 `setup.sh` 共用 `bun.lock`（`bun install --frozen-lockfile`，零锁文件改动）；冷启动验证耗时 `12.17 s`（exit 0），二次幂等复跑跳过重装耗时 `2.13 s`（exit 0），均验证 `ffmpeg.exe` 执行与 Chromium 启动退出 |
+| 同输入及延迟样例 | P0 通过 | `docs/fixtures/motion.html`（25 fps，1200 ms，31 帧）：① `same`（`--offset 0`）：`compared=31`，`meanMismatch=0`，`timingError={startS:0,endS:0,peakS:0,durationS:0}`，`pass={pixels:true,timing:true}`；② `late`（+120 ms，`--offset 0`）：`compared=31`，`meanMismatch=0.0208`，`timingError.startS=+0.12s`，`pass.timing=false`；③ `late`（自动对齐）：`offset=+3`，`compared=28`，`meanMismatch=0.0006`，`timingError.startS=0s`（原始延迟与对齐误差分离记录）；④ `filmstrip`/`compare` 均验证首末行画面、差异列红像素及显式冲突偏移隐藏旧差异；⑤ 含中文与空格的本地 `file://` 路径采集通过 |
+| Canvas / GL 输出 | P0 通过 | 新增本地 `docs/fixtures/canvas-gl.html`（WebGL2 + Canvas 2D），`--clock virtual --gl` 实测产出 `gl/gl.json`、`gl/draws.json`、`gl/summary.md`、`gl/shaders/p1.vert`、`gl/shaders/p1.frag`、`gl/canvas2d-c2.txt`、`gl-track.json`；`uProgress` 通道拟合 `linear`（RMSE < 0.02），`gl.ts compare` 0 failing，目录边界隔离验证通过 |
+| 跨平台 CI 矩阵 | 已配置（Linux 实跑待 GitHub Actions 触发） | 已新增 `.github/workflows/reanimate-regression.yml`（`ubuntu-latest` + `windows-latest`，无 API 密钥，全本地夹具）；本机仅实测 Windows，Linux 结果待 CI 运行确认（复跑命令：`bash skills/reanimate/scripts/setup.sh && node --test skills/reanimate/scripts/regression.test.mjs skills/reanimate/scripts/browser.test.mjs`） |
+| OpenCV 与 HyperFrames | 待实施（P1 / P2） | 待按阶段实施与实测 |
 
 提交精简结论、可重复命令及自制样例。大体积帧目录、私有素材、浏览器缓存和本机绝对路径留在本地。若某阶段失败，记录最小复现、失败证据与下一步。

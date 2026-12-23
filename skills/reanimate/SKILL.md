@@ -38,8 +38,16 @@ Infer what you can from the request and the repo. Ask only when two readings lea
 `<skill>` below is the directory this SKILL.md lives in. Scripts need [Bun](https://bun.sh); the first run downloads Playwright's Chromium and a static ffmpeg (about 250 MB).
 
 ```bash
-bash <skill>/scripts/setup.sh      # installs playwright, ffmpeg, pixelmatch once; prints "ready"
+# macOS / Linux
+bash <skill>/scripts/setup.sh      # installs locked deps, checks Chromium and ffmpeg; prints "ready"
 ```
+
+```powershell
+# Windows (PowerShell 5.1+ / 7+)
+powershell -ExecutionPolicy Bypass -File <skill>\scripts\setup.ps1
+```
+
+Both setup scripts share `bun.lock` (`bun install --frozen-lockfile`) and are idempotent: re-running them skips healthy dependencies and only verifies `ffmpeg` and Chromium launch/close. On Windows, quote paths containing spaces or Chinese characters (`--url "C:\path with space\测试\motion.html"`).
 
 All scripts are run with `bun <skill>/scripts/<name>.ts --help`. They are deterministic and share one rule: capture the reference and the clone with the **same** viewport, selector crop, trigger, duration and fps, otherwise the comparison measures your setup instead of your work.
 

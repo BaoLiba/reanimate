@@ -7,7 +7,7 @@ import { comparisonRows } from "./sheet-range.ts";
 import { chromium } from "playwright";
 import { join, basename } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
-import { abs, ensureDir, listFrames, num, pad, parseArgs, readJson, usage } from "./lib.ts";
+import { abs, ensureDir, formatBrowserLaunchError, listFrames, num, pad, parseArgs, readJson, usage } from "./lib.ts";
 
 const HELP = `
 sheet.ts — labelled contact sheets.
@@ -55,6 +55,7 @@ if (mode === "filmstrip") {
   let frames = listFrames(dir).map((p, i) => ({ p, i }));
   const from = num(a.from, 0), to = num(a.to, frames.length - 1);
   frames = frames.filter((f) => f.i >= from && f.i <= to && (f.i - from) % every === 0);
+  if (!frames.length) throw new Error("no frames selected for filmstrip");
   for (let s = 0; s * per < frames.length; s++) {
     const chunk = frames.slice(s * per, (s + 1) * per);
     const cells = chunk.map((f) => `<div class="cell"><img src="${fileUrl(f.p)}" style="width:${width}px"><div class="cap">${label(f.i, fps)}</div></div>`).join("");
@@ -72,6 +73,7 @@ if (mode === "filmstrip") {
   const fps = num(a.fps, report?.fps ?? fpsOf(refDir, 25));
   const { idx, offset } = comparisonRows(ref.length, clone.length, report?.offset, a.offset,
     num(a.from, 0), num(a.to, ref.length - 1), every);
+  if (!idx.length) throw new Error("no overlapping frames selected for compare sheet");
   if (per <= 0 || !Number.isInteger(per)) throw new Error("--per-sheet must be a positive integer");
   // An explicit override may invalidate the existing diff images and scores.
   if (report && offset !== report.offset) {
@@ -94,7 +96,12 @@ if (mode === "filmstrip") {
   }
 } else usage(HELP);
 
-const browser = await chromium.launch();
+let browser;
+try {
+  browser = await chromium.launch();
+} catch (err) {
+  throw formatBrowserLaunchError(err);
+}
 const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
 const paths: string[] = [];
 for (const s of sheets) {

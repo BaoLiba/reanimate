@@ -1,20 +1,44 @@
 // Shared helpers for the reanimate scripts. Bun + TypeScript, no build step.
 import { mkdirSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 
 export const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 
+export function setupHint(): string {
+  return process.platform === "win32"
+    ? "Run: powershell -ExecutionPolicy Bypass -File skills/reanimate/scripts/setup.ps1"
+    : "Run: bash skills/reanimate/scripts/setup.sh";
+}
+
+/** Convert a URL or local filesystem path (including Windows drive letters, spaces, and Unicode) to a browser URL. */
+export function toPageUrl(raw: string): string {
+  const s = String(raw).trim();
+  if (!s) throw new Error("empty --url");
+  if (!/^[a-zA-Z]:[\\/]/.test(s) && /^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
+  return pathToFileURL(resolve(s)).href;
+}
+
+export function formatBrowserLaunchError(err: unknown): Error {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/Executable doesn't exist|browserType\.launch|Failed to launch|ENOENT/i.test(msg)) {
+    return new Error(`Playwright Chromium failed to launch (missing browser binary or runtime dependency). ${setupHint()}\nOriginal error: ${msg}`);
+  }
+  return err instanceof Error ? err : new Error(msg);
+}
+
 export function ffmpegPath(): string {
   const bin = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
   const p = join(SCRIPTS_DIR, "node_modules", "ffmpeg-static", bin);
-  if (!existsSync(p)) throw new Error(`ffmpeg missing at ${p}. Install the script dependencies and verify ffmpeg-static.`);
+  if (!existsSync(p)) throw new Error(`ffmpeg missing at ${p}. ${setupHint()}`);
   return p;
 }
 
 export function ffmpeg(args: string[], opts: { quiet?: boolean } = {}): string {
-  const r = spawnSync(ffmpegPath(), ["-hide_banner", "-loglevel", opts.quiet ? "error" : "warning", ...args], { encoding: "utf8", maxBuffer: 64 << 20 });
+  const bin = ffmpegPath();
+  const r = spawnSync(bin, ["-hide_banner", "-loglevel", opts.quiet ? "error" : "warning", ...args], { encoding: "utf8", maxBuffer: 64 << 20 });
+  if (r.error) throw new Error(`ffmpeg failed to start (${bin}): ${r.error.message}. ${setupHint()}`);
   if (r.status !== 0) throw new Error(`ffmpeg failed (${r.status}): ${r.stderr}`);
   return r.stderr;
 }
