@@ -340,6 +340,134 @@ def sample_init_template(video_path: str, init_frame: int, rx: int, ry: int, rw:
         cap.release()
 
 
+def classify_unknown_and_shot_coverage(
+    observations: list[dict[str, Any]],
+    init_frame: int,
+    shot_info: Optional[dict[str, Any]],
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], dict[str, int]]:
+    """
+    P4-1: Annotate every observation with shotIndex and classify unknown frames into:
+      - shot_boundary_outside: frame belongs to a different shot than init_frame's shot
+      - target_not_appeared:   inside active shot, before target first becomes tracked
+      - target_occluded:       inside active shot, temporary loss between first and last tracked frame (recovers)
+      - tracking_failed:       inside active shot, unrecovered loss (tail loss or no sustained lock)
+
+    Preserves full-video trackingRatio AND reports activeShot coverage over the ENTIRE detected shot
+    (NEVER trimming tracking_failed frames post-hoc to inflate coverage).
+    """
+    frame_count = len(observations)
+    shots = (shot_info or {}).get("shots") or [
+        {
+            "shotIndex": 0,
+            "startFrame": 0,
+            "endFrame": max(0, frame_count - 1),
+            "startMs": observations[0]["tMs"] if observations else 0.0,
+            "endMs": observations[-1]["tMs"] if observations else 0.0,
+            "durationMs": (observations[-1]["tMs"] - observations[0]["tMs"]) if frame_count > 1 else 0.0,
+            "frameCount": frame_count,
+            "startConfidence": 1.0,
+        }
+    ]
+
+    # Map frame -> shotIndex
+    frame_to_shot: dict[int, int] = {}
+    init_shot = shots[0]
+    for s in shots:
+        for f in range(s["startFrame"], s["endFrame"] + 1):
+            frame_to_shot[f] = s["shotIndex"]
+        if s["startFrame"] <= init_frame <= s["endFrame"]:
+            init_shot = s
+
+    s_start = int(init_shot["startFrame"])
+    s_end = int(init_shot["endFrame"])
+    in_shot_tracked = [
+        o["frame"]
+        for o in observations
+        if s_start <= o["frame"] <= s_end and o["status"] == "tracked"
+    ]
+    first_in_shot = in_shot_tracked[0] if in_shot_tracked else None
+    last_in_shot = in_shot_tracked[-1] if in_shot_tracked else None
+
+    reason_counts = {
+        "shot_boundary_outside": 0,
+        "target_not_appeared": 0,
+        "target_occluded": 0,
+        "tracking_failed": 0,
+    }
+    shot_reason_counts = {
+        "target_not_appeared": 0,
+        "target_occluded": 0,
+        "tracking_failed": 0,
+    }
+
+    for o in observations:
+        f = int(o["frame"])
+        o["shotIndex"] = frame_to_shot.get(f, 0)
+        if o["status"] == "tracked":
+            o["reason"] = None
+            continue
+        if f < s_start or f > s_end:
+            reason = "shot_boundary_outside"
+        elif first_in_shot is None or len(in_shot_tracked) <= 1:
+            reason = "tracking_failed"
+        elif f < first_in_shot:
+            reason = "target_not_appeared"
+        elif f > last_in_shot:
+            reason = "tracking_failed"
+        else:
+            reason = "target_occluded"
+        o["reason"] = reason
+        reason_counts[reason] += 1
+        if reason in shot_reason_counts:
+            shot_reason_counts[reason] += 1
+
+    shot_frame_count = max(1, s_end - s_start + 1)
+    shot_tracked_count = len(in_shot_tracked)
+    shot_unknown_count = shot_frame_count - shot_tracked_count
+
+    active_shot_summary = {
+        "shotIndex": int(init_shot["shotIndex"]),
+        "startFrame": s_start,
+        "endFrame": s_end,
+        "startMs": init_shot["startMs"],
+        "endMs": init_shot["endMs"],
+        "durationMs": round(float(init_shot["endMs"]) - float(init_shot["startMs"]), 3),
+        "frameCount": shot_frame_count,
+        "trackedFrames": shot_tracked_count,
+        "unknownFrames": shot_unknown_count,
+        "coverage": round(shot_tracked_count / float(shot_frame_count), 4),
+        "unknownReasonCounts": shot_reason_counts,
+        "basis": "auto-detected-shot-boundary-untrimmed",
+    }
+
+    # Effective action interval: spans from first appearance inside the active shot through the end
+    # of the active shot (so unrecovered tail tracking_failed frames remain honestly in the denominator!).
+    eff_start = first_in_shot if first_in_shot is not None else s_start
+    eff_end = s_end
+    eff_frame_count = max(1, eff_end - eff_start + 1)
+    eff_tracked = sum(
+        1 for o in observations if eff_start <= o["frame"] <= eff_end and o["status"] == "tracked"
+    )
+    eff_unknown = eff_frame_count - eff_tracked
+    effective_action = {
+        "startFrame": eff_start,
+        "endFrame": eff_end,
+        "startMs": observations[eff_start]["tMs"] if observations else 0.0,
+        "endMs": observations[eff_end]["tMs"] if observations else 0.0,
+        "durationMs": round(observations[eff_end]["tMs"] - observations[eff_start]["tMs"], 3)
+        if observations
+        else 0.0,
+        "frameCount": eff_frame_count,
+        "trackedFrames": eff_tracked,
+        "unknownFrames": eff_unknown,
+        "coverage": round(eff_tracked / float(eff_frame_count), 4),
+        "includesUnrecoveredTailLoss": shot_reason_counts["tracking_failed"] > 0,
+        "basis": "first-appearance-to-shot-end-preserving-tail-failures",
+    }
+
+    return active_shot_summary, effective_action, reason_counts
+
+
 def main() -> int:
     t_wall_start = time.perf_counter()
     parser = argparse.ArgumentParser(description="OpenCV single-target video motion tracker")
@@ -353,6 +481,8 @@ def main() -> int:
     parser.add_argument("--selector", default="#target", help="Selector name written into track.json (default: #target)")
     parser.add_argument("--prop", default="x", choices=["x", "y", "cx", "cy", "dx", "dy"], help="Property for easing.ts --series export (default: x)")
     parser.add_argument("--ffmpeg", default=None, help="Path to ffmpeg binary for exact PTS extraction")
+    parser.add_argument("--no-detect-shots", action="store_true", help="Disable P4-1 automatic shot boundary detection")
+    parser.add_argument("--min-shot-frames", type=int, default=6, help="Minimum frames between consecutive shot cuts")
     parser.add_argument("--print-series", action="store_true", help="Print easing.ts --series JSON array to stdout instead of summary")
     args = parser.parse_args()
 
@@ -522,6 +652,31 @@ def main() -> int:
     effective_fps = nominal_fps if nominal_fps > 0 else measured_fps
     dropped_frames = detect_dropped_frames(timestamps_ms, effective_fps)
 
+    # P4-1: Automatic shot boundary detection & unknown-frame reason classification
+    shot_info: Optional[dict[str, Any]] = None
+    if not args.no_detect_shots:
+        try:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            from detect_shots import detect_shots_in_video  # type: ignore
+
+            shot_info = detect_shots_in_video(
+                video_path=video_path,
+                ffmpeg_bin=args.ffmpeg,
+                use_pyscenedetect=True,
+                min_shot_frames=args.min_shot_frames,
+                precomputed_timestamps_ms=timestamps_ms,
+            )
+        except Exception as exc:
+            shot_info = {"schema": "reanimate.shots.v1", "error": str(exc), "cuts": [], "shots": []}
+
+    active_shot_summary, effective_action, unknown_reason_counts = classify_unknown_and_shot_coverage(
+        observations=observations,
+        init_frame=args.init_frame,
+        shot_info=shot_info,
+    )
+
     tracked_obs = [o for o in observations if o["status"] == "tracked"]
     unknown_obs = [o for o in observations if o["status"] != "tracked"]
     disp_dx = round(tracked_obs[-1]["x"] - tracked_obs[0]["x"], 2) if len(tracked_obs) >= 2 else 0.0
@@ -569,10 +724,14 @@ def main() -> int:
             "droppedFrames": dropped_frames,
         },
         "roi": {"x": rx, "y": ry, "w": rw, "h": rh, "initFrame": args.init_frame},
+        "shots": shot_info,
         "summary": {
             "trackedFrames": len(tracked_obs),
             "unknownFrames": len(unknown_obs),
             "trackingRatio": round(len(tracked_obs) / float(frame_count), 4),
+            "unknownReasonCounts": unknown_reason_counts,
+            "activeShot": active_shot_summary,
+            "effectiveActionInterval": effective_action,
             "minConfidence": round(min((o["confidence"] for o in observations), default=0.0), 4),
             "meanTrackedConfidence": round(
                 sum(o["confidence"] for o in tracked_obs) / float(len(tracked_obs)), 4
