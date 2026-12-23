@@ -403,3 +403,106 @@ test("P2 automatic closed-loop (8 cases): linear, ease-in, ease-out, ease-in-out
     console.log("P2_AUTO8_SUMMARY=" + JSON.stringify(summary, null, 2));
   }
 });
+
+test("P2 preflight-failed report consistency: first failure writes failed/unverified report, and reused output dir overwrites stale PASS without deleting user files", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "reanimate p2 preflight-fail "));
+  t.after(() => safeCleanup(root));
+
+  // Prepare reference frames + track
+  const refDir = join(root, "ref");
+  const cap = await runBunAsync("capture.ts", [
+    "--url", join(FIXTURES_DIR, "motion.html"),
+    "--out", refDir, "--viewport", "320x180", "--clock", "virtual",
+    "--fps", "25", "--duration", "1200", "--track", "#dot",
+  ]);
+  assert.equal(cap.status, 0, `capture failed: ${cap.stderr}`);
+
+  // Generate a valid project first
+  const projDir = join(root, "proj");
+  const gen = await runBunAsync("hyperframes-export.ts", [
+    "generate", "--out", projDir,
+    "--width", "320", "--height", "180", "--fps", "25", "--duration-ms", "1240",
+    "--start-ms", "200", "--motion-duration-ms", "600", "--dx", "240", "--dy", "0", "--ease", "linear",
+    "--source-note", "Preflight failure report consistency test",
+  ]);
+  assert.equal(gen.status, 0, gen.stderr);
+  const validHtml = readFileSync(join(projDir, "index.html"), "utf8");
+  // Break the HyperFrames contract (data-composition-variables must be an array) so hyperframes check fails deterministically
+  const brokenHtml = validHtml.replace(/data-composition-variables='[^']*'/, `data-composition-variables='{"broken":true}'`);
+  assert.notEqual(brokenHtml, validHtml);
+
+  // Scenario A: First-run failure into a fresh output directory
+  writeFileSync(join(projDir, "index.html"), brokenHtml, "utf8");
+  const firstFailDir = join(root, "out-first-fail");
+  const firstFail = await runBunAsync("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", join(refDir, "frames"),
+    "--ref-track", join(refDir, "track.json"), "--out", firstFailDir, "--workers", "1",
+    ...hfArgs(),
+  ]);
+  assert.notEqual(firstFail.status, 0, "first-run preflight failure must exit non-zero");
+  assert.ok(existsSync(join(firstFailDir, "verification-report.json")), "must write verification-report.json on preflight failure");
+  assert.ok(existsSync(join(firstFailDir, "verification-report.md")), "must write verification-report.md on preflight failure");
+
+  const failJson1 = JSON.parse(readFileSync(join(firstFailDir, "verification-report.json"), "utf8"));
+  assert.equal(failJson1.overallStatus, "failed_preflight");
+  assert.equal(failJson1.variants.length, 1);
+  assert.equal(failJson1.variants[0].checkStatus, "failed");
+  assert.equal(failJson1.variants[0].checkPassed, false);
+  assert.equal(failJson1.variants[0].renderStatus, "unverified_preflight_failed");
+  assert.equal(failJson1.variants[0].pixelComparison.status, "unverified_preflight_failed");
+  assert.equal(failJson1.variants[0].trajectoryComparison.verificationMode, "unverified_preflight_failed");
+  assert.equal(failJson1.variants[0].trajectoryComparison.referenceMatchStatus, "unverified_preflight_failed");
+  assert.equal(failJson1.variants[0].trajectoryComparison.passTrajectory, null);
+  assert.equal(failJson1.variants[0].trajectoryComparison.passReferenceMatch, null);
+
+  const failMd1 = readFileSync(join(firstFailDir, "verification-report.md"), "utf8");
+  assert.match(failMd1, /\| original \| FAILED \|/);
+  assert.match(failMd1, /UNVERIFIED \(preflight failed\)/);
+  assert.doesNotMatch(failMd1, /\| PASS \|/);
+
+  // Scenario B: PASS run first, add unrelated user file in the output dir, then break project & reuse SAME output dir
+  writeFileSync(join(projDir, "index.html"), validHtml, "utf8");
+  const reuseDir = join(root, "out-reuse");
+  const passRun = await runBunAsync("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", join(refDir, "frames"),
+    "--ref-track", join(refDir, "track.json"), "--out", reuseDir, "--workers", "1",
+    ...hfArgs(),
+  ]);
+  assert.equal(passRun.status, 0, `baseline pass run failed: ${passRun.stderr}`);
+  const passJson = JSON.parse(readFileSync(join(reuseDir, "verification-report.json"), "utf8"));
+  assert.equal(passJson.overallStatus, "completed");
+  assert.equal(passJson.variants[0].checkStatus, "passed");
+  assert.equal(passJson.variants[0].checkPassed, true);
+  assert.equal(passJson.variants[0].trajectoryComparison.passTrajectory, true);
+
+  // Place an unrelated user file inside reuseDir that MUST NOT be deleted
+  const userFile = join(reuseDir, "user-notes.txt");
+  writeFileSync(userFile, "do-not-delete-this-user-file\n", "utf8");
+
+  // Break HTML and re-run verify into the exact same reuseDir
+  writeFileSync(join(projDir, "index.html"), brokenHtml, "utf8");
+  const reuseFail = await runBunAsync("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", join(refDir, "frames"),
+    "--ref-track", join(refDir, "track.json"), "--out", reuseDir, "--workers", "1",
+    ...hfArgs(),
+  ]);
+  assert.notEqual(reuseFail.status, 0, "reused-dir preflight failure must exit non-zero");
+
+  // Verify stale PASS reports were overwritten with failed/unverified reports
+  const reuseJson = JSON.parse(readFileSync(join(reuseDir, "verification-report.json"), "utf8"));
+  assert.equal(reuseJson.overallStatus, "failed_preflight");
+  assert.equal(reuseJson.variants[0].checkStatus, "failed");
+  assert.equal(reuseJson.variants[0].checkPassed, false);
+  assert.equal(reuseJson.variants[0].renderStatus, "unverified_preflight_failed");
+  assert.equal(reuseJson.variants[0].trajectoryComparison.passTrajectory, null);
+
+  const reuseMd = readFileSync(join(reuseDir, "verification-report.md"), "utf8");
+  assert.match(reuseMd, /Overall Status: `failed_preflight`/);
+  assert.match(reuseMd, /\| original \| FAILED \|/);
+  assert.match(reuseMd, /UNVERIFIED \(preflight check failed\)/);
+  assert.doesNotMatch(reuseMd, /\| PASSED \|/);
+  assert.doesNotMatch(reuseMd, /\| PASS \|/);
+
+  // Verify unrelated user file was preserved intact
+  assert.equal(readFileSync(userFile, "utf8"), "do-not-delete-this-user-file\n");
+});

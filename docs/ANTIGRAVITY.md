@@ -91,7 +91,7 @@ Write-Output $root
 
 | 项目 | 状态 | 实测结果与误差记录 |
 |---|---|---|
-| 合成 PNG、纯函数与轨迹覆盖率回归 | P0 + P0-B02/B03/B04 通过 | `node --test skills/reanimate/scripts/regression.test.mjs` **27/27 通过**：覆盖偏移对齐、零重叠拦截、GL 文件名、Windows 盘符/空格/中文 `toPageUrl`、浏览器缺失诊断、P0-B02 二次加速 vs 匀速反例、P0-B03 全部 8 组覆盖率场景（完整 31 帧、显式 null、删除中间 6 帧、前 21 帧截断、参考缺帧、双方同缺帧、25fps vs 30fps、合法 VFR）及数据不足返回 `unverified`、P0-B04 `checkStatus` 三态（`passed`/`failed`/`skipped`） |
+| 合成 PNG、纯函数与轨迹覆盖率回归 | P0 + P0-B02/B03/B04 通过 | `node --test skills/reanimate/scripts/regression.test.mjs` **28/28 通过**：覆盖偏移对齐、零重叠拦截、GL 文件名、Windows 盘符/空格/中文 `toPageUrl`、浏览器缺失诊断、P0-B02 二次加速 vs 匀速反例、P0-B03 全部 8 组覆盖率场景及数据不足返回 `unverified`、P0-B04 `checkStatus` 三态（`passed`/`failed`/`skipped`）及预检失败报告一致性 |
 | Windows 安装两次 | P0 通过 | `setup.ps1` 与 `setup.sh` 共用 `bun.lock`（`bun install --frozen-lockfile`，零锁文件改动）；冷启动验证耗时 `12.17 s`（exit 0），二次幂等复跑跳过重装耗时 `2.13 s`（exit 0），均验证 `ffmpeg.exe` 执行与 Chromium 启动退出 |
 | 同输入及延迟样例 | P0 通过 | `docs/fixtures/motion.html`（25 fps，1200 ms，31 帧）：① `same`（`--offset 0`）：`compared=31`，`meanMismatch=0`，`timingError={startS:0,endS:0,peakS:0,durationS:0}`，`pass={pixels:true,timing:true}`；② `late`（+120 ms，`--offset 0`）：`compared=31`，`meanMismatch=0.0208`，`timingError.startS=+0.12s`，`pass.timing=false`；③ `late`（自动对齐）：`offset=+3`，`compared=28`，`meanMismatch=0.0006`，`timingError.startS=0s`（原始延迟与对齐误差分离记录）；④ `filmstrip`/`compare` 均验证首末行画面、差异列红像素及显式冲突偏移隐藏旧差异；⑤ 含中文与空格的本地 `file://` 路径采集通过 |
 | Canvas / GL 输出 | P0 通过 | 新增本地 `docs/fixtures/canvas-gl.html`（WebGL2 + Canvas 2D），`--clock virtual --gl` 实测产出 `gl/gl.json`、`gl/draws.json`、`gl/summary.md`、`gl/shaders/p1.vert`、`gl/shaders/p1.frag`、`gl/canvas2d-c2.txt`、`gl-track.json`；`uProgress` 通道拟合 `linear`（RMSE < 0.02），`gl.ts compare` 0 failing，目录边界隔离验证通过 |

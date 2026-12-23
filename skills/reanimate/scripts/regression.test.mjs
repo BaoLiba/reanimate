@@ -9,7 +9,7 @@ import { comparisonRows } from "./sheet-range.ts";
 import { traceFilename } from "./gl.ts";
 import { toPageUrl, formatBrowserLaunchError } from "./lib.ts";
 import { evaluateTrajectoryAgainstReference, fitMotionCurveFromPoints } from "./trajectory-eval.ts";
-import { checkStatusToPassed, formatCheckStatusLabel } from "./hyperframes-export.ts";
+import { buildPreflightFailedVariant, checkStatusToPassed, formatCheckStatusLabel, renderVerificationMarkdown } from "./hyperframes-export.ts";
 // Run with Node 22.18+ after installing the script dependencies.
 
 function compare(t, startA, startB, args = []) {
@@ -326,4 +326,35 @@ test("P0-B04 unit: checkStatus explicitly distinguishes passed, failed, and skip
   assert.equal(formatCheckStatusLabel("passed"), "PASSED");
   assert.equal(formatCheckStatusLabel("failed"), "FAILED");
   assert.equal(formatCheckStatusLabel("skipped"), "SKIPPED");
+});
+
+test("preflight-failed report marks checkStatus=failed, checkPassed=false, and render/trajectory unverified", () => {
+  const v = buildPreflightFailedVariant({
+    name: "original",
+    theme: { background: "#182536", dotColor: "#ffba59" },
+    hyperframesVersion: "0.10.36",
+    checkError: "invalid_composition_variables_declaration",
+  });
+  assert.equal(v.checkStatus, "failed");
+  assert.equal(v.checkPassed, false);
+  assert.equal(v.renderStatus, "unverified_preflight_failed");
+  assert.equal(v.pixelComparison.status, "unverified_preflight_failed");
+  assert.equal(v.trajectoryComparison.verificationMode, "unverified_preflight_failed");
+  assert.equal(v.trajectoryComparison.referenceMatchStatus, "unverified_preflight_failed");
+  assert.equal(v.trajectoryComparison.passTrajectory, null);
+  assert.equal(v.trajectoryComparison.passReferenceMatch, null);
+
+  const md = renderVerificationMarkdown({
+    overallStatus: "failed_preflight",
+    hyperframesVersion: "0.10.36",
+    inputResolution: { width: 320, height: 180 },
+    timebase: { fps: 25, totalDurationMs: 1240 },
+    provenance: { mode: "manual-override", sourceNote: "unit test" },
+    variants: [v],
+  });
+  assert.match(md, /Overall Status: `failed_preflight`/);
+  assert.match(md, /\| original \| FAILED \|/);
+  assert.match(md, /UNVERIFIED \(preflight failed\)/);
+  assert.match(md, /UNVERIFIED \(preflight check failed\)/);
+  assert.doesNotMatch(md, /\| PASS \|/);
 });

@@ -33,6 +33,101 @@ export function formatCheckStatusLabel(status: CheckStatus): string {
   return "SKIPPED";
 }
 
+export function buildPreflightFailedVariant(opts: {
+  name: string;
+  theme: { background: string; dotColor: string };
+  hyperframesVersion: string;
+  checkError: string;
+}) {
+  return {
+    variant: opts.name,
+    theme: opts.theme,
+    hyperframesVersion: opts.hyperframesVersion,
+    checkStatus: "failed" as CheckStatus,
+    checkPassed: false,
+    checkError: opts.checkError,
+    renderStatus: "unverified_preflight_failed" as const,
+    framesRendered: 0,
+    pixelComparison: {
+      status: "unverified_preflight_failed" as const,
+      rawOffset0: null,
+      autoAligned: null,
+    },
+    trajectoryComparison: {
+      verificationMode: "unverified_preflight_failed" as const,
+      referenceMatchStatus: "unverified_preflight_failed" as const,
+      trackedFrames: 0,
+      unknownFrames: 0,
+      meanConfidence: null,
+      displacementPx: null,
+      displacementErrorPx: null,
+      motionWindowMs: null,
+      timingErrorMs: null,
+      bestFitEasing: null,
+      jointFit: null,
+      compareToRefTrack: null,
+      referenceComparison: null,
+      passSelfConsistency: null,
+      passReferenceMatch: null,
+      passTrajectory: null,
+      failReasons: [
+        "preflight check failed; render, pixel comparison, and trajectory verification were not executed",
+      ],
+    },
+  };
+}
+
+export function renderVerificationMarkdown(summaryReport: any): string {
+  const manifest = summaryReport;
+  const variants: any[] = summaryReport.variants ?? [];
+  const failedChecks = variants.filter((v) => v.checkStatus === "failed");
+  const lines = [
+    `# HyperFrames Local Verification Report`,
+    ``,
+    `- Overall Status: \`${summaryReport.overallStatus ?? "completed"}\``,
+    `- HyperFrames CLI: \`${summaryReport.hyperframesVersion}\` (local offline render, no upload)`,
+    `- Resolution & Timebase: ${manifest.inputResolution.width}x${manifest.inputResolution.height} @ ${manifest.timebase.fps} fps (${manifest.timebase.totalDurationMs} ms)`,
+    `- Provenance (${manifest.provenance.mode ?? "manual-override"}): ${manifest.provenance.sourceNote}`,
+    ``,
+    `## Pixel Diff vs Reference Trajectory Diff (Separated)`,
+    ``,
+    `| Variant | Preflight Check | Theme (bg / dot) | Raw Offset=0 Pixel Mismatch | Raw Timing Err (start/end) | Auto-Align Offset & Mismatch | Ref Trajectory X/Y mean & max (px) | nRMSE (X/Y) | Coverage (ref / clone / overlap) | Easing (ref → clone) | Trajectory Verdict |`,
+    `|---|---|---|---|---|---|---|---|---|---|---|`,
+    ...variants.map((v) => {
+      const checkCol = formatCheckStatusLabel(v.checkStatus);
+      if (v.checkStatus === "failed" || v.renderStatus === "unverified_preflight_failed") {
+        return `| ${v.variant} | ${checkCol} | \`${v.theme.background}\` / \`${v.theme.dotColor}\` | UNVERIFIED (preflight failed) | UNVERIFIED (preflight failed) | UNVERIFIED (preflight failed) | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED (preflight check failed) |`;
+      }
+      const raw = v.pixelComparison.rawOffset0;
+      const auto = v.pixelComparison.autoAligned;
+      const trk = v.trajectoryComparison;
+      const rc = trk.referenceComparison;
+      const xyErr = rc ? `X:${rc.x.meanAbsDiffPx}/${rc.x.maxAbsDiffPx}, Y:${rc.y.meanAbsDiffPx}/${rc.y.maxAbsDiffPx}` : "N/A (no ref-track)";
+      const nrmse = rc ? `${rc.x.normalizedRmse} / ${rc.y.normalizedRmse}` : "N/A";
+      const cov = rc
+        ? `${(rc.coverage.reference.coverage * 100).toFixed(1)}% / ${(rc.coverage.clone.coverage * 100).toFixed(1)}% / ${(rc.coverage.effectiveOverlapCoverage * 100).toFixed(1)}%`
+        : `${((trk.trackedFrames / Math.max(1, v.framesRendered)) * 100).toFixed(1)}%`;
+      const easeCol = rc ? `${rc.easing.reference.family} → ${rc.easing.clone.family}` : `self:${trk.jointFit.family}`;
+      const verdict = trk.verificationMode === "self-consistency-only"
+        ? `SELF-ONLY (${trk.passSelfConsistency ? "self-ok" : "self-fail"}, ref unverified)`
+        : (trk.passTrajectory ? "PASS" : `FAIL (${trk.failReasons.join("; ")})`);
+      return `| ${v.variant} | ${checkCol} | \`${v.theme.background}\` / \`${v.theme.dotColor}\` | ${(raw.meanMismatch * 100).toFixed(2)}% (${raw.passPixels ? "PASS" : "FAIL"}) | ${raw.timingErrorS.startS}s / ${raw.timingErrorS.endS}s (${raw.passTiming ? "PASS" : "FAIL"}) | offset ${auto.offset}, ${(auto.meanMismatch * 100).toFixed(2)}% | ${xyErr} | ${nrmse} | ${cov} | ${easeCol} | ${verdict} |`;
+    }),
+    ``,
+  ];
+  if (failedChecks.length > 0) {
+    lines.push(`## Preflight Check Failure`, ``);
+    for (const v of failedChecks) {
+      lines.push(`- **${v.variant}**: preflight check failed; render, pixel comparison, and trajectory verification were not executed.`);
+      if (v.checkError) {
+        const snippet = String(v.checkError).trim().split(/\r?\n/).slice(0, 12).join("\n");
+        lines.push("", "```text", snippet, "```", "");
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
 const HELP = `
 hyperframes-export.ts — local HyperFrames HTML + GSAP generator and verification runner (optional P2 module).
 
@@ -522,7 +617,9 @@ function evaluateVariant(opts: {
   const expectedStartMs = opts.manifest.motion.startMs;
   const expectedEndMs = opts.manifest.motion.endMs;
 
-  // 1. Preflight check (local lint + runtime validation): explicitly distinguish passed / failed / skipped
+  // 1. Preflight check (local lint + runtime validation): explicitly distinguish passed / failed / skipped.
+  // When check fails, return a structured failed/unverified variant so the caller writes updated reports
+  // (preventing stale PASS reports in a reused output directory) and exits non-zero.
   let checkStatus: CheckStatus = "skipped";
   if (!opts.skipCheck) {
     const checkRes = spawnSync(
@@ -531,9 +628,16 @@ function evaluateVariant(opts: {
       { cwd: opts.projectDir, encoding: "utf8", maxBuffer: 64 << 20, timeout: 180000 }
     );
     if (checkRes.error || checkRes.status !== 0) {
-      checkStatus = "failed";
       const detail = checkRes.error ? checkRes.error.message : `${checkRes.stderr}\n${checkRes.stdout}`.trim();
-      throw new Error(`hyperframes check (${opts.name}) failed (checkStatus=${checkStatus}):\n${detail}`);
+      const theme = opts.variables
+        ? { background: opts.variables.bgColor, dotColor: opts.variables.dotColor }
+        : opts.manifest.theme;
+      return buildPreflightFailedVariant({
+        name: opts.name,
+        theme,
+        hyperframesVersion: opts.hf.version,
+        checkError: detail || `hyperframes check exited with code ${checkRes.status}`,
+      });
     }
     checkStatus = "passed";
   }
@@ -669,8 +773,10 @@ function evaluateVariant(opts: {
     hyperframesVersion: opts.hf.version,
     checkStatus,
     checkPassed,
+    renderStatus: "rendered" as const,
     framesRendered: vt.video.frameCount,
     pixelComparison: {
+      status: "compared" as const,
       rawOffset0: {
         offset: rawReport.offset,
         compared: rawReport.compared,
@@ -771,8 +877,9 @@ if (import.meta.main) {
       thresholds,
     });
 
-    const variants = [baseline];
-    if (a["recolor-color"] || a["recolor-bg"]) {
+    const variants: any[] = [baseline];
+    const preflightFailed = baseline.checkStatus === "failed";
+    if (!preflightFailed && (a["recolor-color"] || a["recolor-bg"])) {
       const recoloredVars = {
         bgColor: String(a["recolor-bg"] || manifest.theme.background),
         dotColor: String(a["recolor-color"] || manifest.theme.dotColor),
@@ -802,6 +909,7 @@ if (import.meta.main) {
 
     const summaryReport = {
       schema: "reanimate.hyperframes.verification.v2",
+      overallStatus: preflightFailed ? "failed_preflight" : "completed",
       hyperframesVersion: hf.version,
       inputResolution: manifest.inputResolution,
       timebase: manifest.timebase,
@@ -810,39 +918,12 @@ if (import.meta.main) {
       variants,
     };
     writeJson(join(outDir, "verification-report.json"), summaryReport);
-
-    const mdLines = [
-      `# HyperFrames Local Verification Report`,
-      ``,
-      `- HyperFrames CLI: \`${hf.version}\` (local offline render, no upload)`,
-      `- Resolution & Timebase: ${manifest.inputResolution.width}x${manifest.inputResolution.height} @ ${manifest.timebase.fps} fps (${manifest.timebase.totalDurationMs} ms)`,
-      `- Provenance (${manifest.provenance.mode ?? "manual-override"}): ${manifest.provenance.sourceNote}`,
-      ``,
-      `## Pixel Diff vs Reference Trajectory Diff (Separated)`,
-      ``,
-      `| Variant | Preflight Check | Theme (bg / dot) | Raw Offset=0 Pixel Mismatch | Raw Timing Err (start/end) | Auto-Align Offset & Mismatch | Ref Trajectory X/Y mean & max (px) | nRMSE (X/Y) | Coverage (ref / clone / overlap) | Easing (ref → clone) | Trajectory Verdict |`,
-      `|---|---|---|---|---|---|---|---|---|---|---|`,
-      ...variants.map((v) => {
-        const raw = v.pixelComparison.rawOffset0;
-        const auto = v.pixelComparison.autoAligned;
-        const trk = v.trajectoryComparison;
-        const rc = trk.referenceComparison;
-        const checkCol = formatCheckStatusLabel(v.checkStatus);
-        const xyErr = rc ? `X:${rc.x.meanAbsDiffPx}/${rc.x.maxAbsDiffPx}, Y:${rc.y.meanAbsDiffPx}/${rc.y.maxAbsDiffPx}` : "N/A (no ref-track)";
-        const nrmse = rc ? `${rc.x.normalizedRmse} / ${rc.y.normalizedRmse}` : "N/A";
-        const cov = rc
-          ? `${(rc.coverage.reference.coverage * 100).toFixed(1)}% / ${(rc.coverage.clone.coverage * 100).toFixed(1)}% / ${(rc.coverage.effectiveOverlapCoverage * 100).toFixed(1)}%`
-          : `${((trk.trackedFrames / Math.max(1, v.framesRendered)) * 100).toFixed(1)}%`;
-        const easeCol = rc ? `${rc.easing.reference.family} → ${rc.easing.clone.family}` : `self:${trk.jointFit.family}`;
-        const verdict = trk.verificationMode === "self-consistency-only"
-          ? `SELF-ONLY (${trk.passSelfConsistency ? "self-ok" : "self-fail"}, ref unverified)`
-          : (trk.passTrajectory ? "PASS" : `FAIL (${trk.failReasons.join("; ")})`);
-        return `| ${v.variant} | ${checkCol} | \`${v.theme.background}\` / \`${v.theme.dotColor}\` | ${(raw.meanMismatch * 100).toFixed(2)}% (${raw.passPixels ? "PASS" : "FAIL"}) | ${raw.timingErrorS.startS}s / ${raw.timingErrorS.endS}s (${raw.passTiming ? "PASS" : "FAIL"}) | offset ${auto.offset}, ${(auto.meanMismatch * 100).toFixed(2)}% | ${xyErr} | ${nrmse} | ${cov} | ${easeCol} | ${verdict} |`;
-      }),
-      ``,
-    ];
-    writeFileSync(join(outDir, "verification-report.md"), mdLines.join("\n"), "utf8");
+    writeFileSync(join(outDir, "verification-report.md"), renderVerificationMarkdown(summaryReport), "utf8");
     console.log(JSON.stringify(summaryReport, null, 2));
+    if (preflightFailed) {
+      console.error(`hyperframes check failed for ${projectDir}; wrote failed/unverified verification report to ${outDir}`);
+      process.exitCode = 1;
+    }
   } else {
     usage(HELP);
   }
