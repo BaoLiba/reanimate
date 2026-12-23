@@ -24,6 +24,11 @@ import {
   type IndependentUiReference,
   type UiMotionThresholds,
 } from "./ui-motion-eval.ts";
+import { writeMotionSceneHyperframesProject } from "./hyperframes-motion-scene.ts";
+import {
+  DEFAULT_MOTION_SCENE_THRESHOLDS,
+  evaluateMotionSceneAgainstTruth,
+} from "./motion-scene-eval.ts";
 
 export type CheckStatus = "passed" | "failed" | "skipped" | "timeout";
 export type StageExecutionStatus = "passed" | "failed" | "skipped" | "timeout" | "not_run";
@@ -97,10 +102,12 @@ const ARTIFACT_MANIFEST_NAME = ".reanimate-artifacts.json";
 const MANAGED_VARIANT_SUBPATHS = [
   "render.mp4",
   "variables.json",
+  "retrack-targets.json",
   "frames",
   "compare-offset0",
   "compare-auto",
   "tracked",
+  "retracked",
   "ui-analysis",
 ];
 
@@ -595,6 +602,7 @@ export function renderVerificationMarkdown(summaryReport: any): string {
   const timedOutChecks = variants.filter((v) => v.checkStatus === "timeout");
   const isPreviewMode = summaryReport.compareMode === "preview";
   const isUiMotion = summaryReport.manifestSchema === "reanimate.hyperframes.ui-motion.manifest.v1" || variants.some((v) => v.uiMotionComparison);
+  const isMotionScene = summaryReport.manifestSchema === "reanimate.hyperframes.motion-scene.manifest.v1" || variants.some((v) => v.motionSceneComparison);
 
   const lines = [
     `# HyperFrames Local Verification Report`,
@@ -629,7 +637,53 @@ export function renderVerificationMarkdown(summaryReport: any): string {
     );
   }
 
-  if (isUiMotion) {
+  if (isMotionScene) {
+    lines.push(
+      `## Motion Scene Verification Summary (Raw Observed / Fitted / Rendered Re-Track)`,
+      ``,
+      `| Variant | Preflight Check | Pixel Compare | Mode / Asset | Camera 5-Probe Err | Targets Summary (center / scale / angle / visCov) | Rendered Re-Track Verdict |`,
+      `|---|---|---|---|---|---|---|`,
+      ...variants.map((v) => {
+        const checkCol = formatCheckStatusLabel(v.checkStatus);
+        if (v.checkStatus === "failed") {
+          return `| ${v.variant} | ${checkCol} | UNVERIFIED (preflight failed) | not_run | UNVERIFIED | UNVERIFIED | UNVERIFIED (preflight check failed) |`;
+        }
+        if (v.checkStatus === "timeout") {
+          return `| ${v.variant} | ${checkCol} | NOT_RUN (check timeout) | not_run | NOT_RUN | NOT_RUN | UNVERIFIED_TIMEOUT (preflight check timed out) |`;
+        }
+        if (v.renderStatus === "UNVERIFIED_TIMEOUT") {
+          return `| ${v.variant} | ${checkCol} | NOT_RUN (render timeout) | not_run | NOT_RUN | NOT_RUN | UNVERIFIED_TIMEOUT (render stage timed out) |`;
+        }
+        const pix = v.pixelComparison;
+        const pixCol = !pix || pix.status === "skipped" || pix.status === "not_run"
+          ? `${(pix?.status ?? "skipped").toUpperCase()}`
+          : pix.status === "UNVERIFIED_TIMEOUT"
+            ? `UNVERIFIED_TIMEOUT (${pix.timeoutMs ?? "?"}ms)`
+            : pix.rawOffset0
+              ? `${(pix.rawOffset0.meanMismatch * 100).toFixed(2)}%${pix.isPreview ? " [PREVIEW]" : ""}`
+              : `UNVERIFIED (${pix.status})`;
+        const ms = v.motionSceneComparison;
+        if (!ms || ms.referenceMatchStatus === "UNVERIFIED_TIMEOUT") {
+          return `| ${v.variant} | ${checkCol} | ${pixCol} | UNVERIFIED_TIMEOUT | UNVERIFIED_TIMEOUT | UNVERIFIED_TIMEOUT | UNVERIFIED_TIMEOUT (re-track timed out) |`;
+        }
+        if (ms.verificationMode === "self-consistency-only") {
+          return `| ${v.variant} | ${checkCol} | ${pixCol} | SELF-ONLY (${ms.assetMode || "proxy"}) | ${ms.renderedCameraStatus ?? "N/A"} | tracked=${ms.renderedSummaryTargets ?? "N/A"} | SELF-ONLY (no --ref-motion; ref unverified) |`;
+        }
+        const rt = ms.renderedRetrack;
+        const camCol = rt?.camera?.truthCameraAllNull
+          ? `blank (nonNull=${rt.camera.nonNullOnBlankFrames})`
+          : rt?.camera?.probeMeanErrorPx != null
+            ? `${rt.camera.probeMeanErrorPx}px (valid ${(rt.camera.validRatio * 100).toFixed(1)}%)`
+            : "N/A";
+        const tCols = Object.values<any>(rt?.targets || {})
+          .map((td) => `${td.id}: ${td.errors?.centerMeanPx ?? "?"}px / ${td.errors?.scaleRelMean != null ? (td.errors.scaleRelMean * 100).toFixed(2) + "%" : "?"} / ${td.errors?.angleMeanAbsDeg ?? "null"}deg / ${(td.coverage?.visible * 100).toFixed(1)}%`)
+          .join("; ");
+        const verdict = rt?.pass ? "PASS" : `FAIL (${(rt?.failReasons || []).join("; ")})`;
+        return `| ${v.variant} | ${checkCol} | ${pixCol} | ${ms.verificationMode} (${ms.assetMode || "proxy"}) | ${camCol} | ${tCols} | ${verdict} |`;
+      }),
+      ``
+    );
+  } else if (isUiMotion) {
     lines.push(
       `## UI Motion Verification Summary`,
       ``,
@@ -774,6 +828,7 @@ const HELP = `
 hyperframes-export.ts — local HyperFrames HTML + GSAP generator and verification runner (optional P2 / P4 module).
 
   bun hyperframes-export.ts generate --out <project-dir> [options]
+    --motion-scene FILE     auto-generate editable multi-layer GSAP + camera + spring project from P4 motion-scene.json
     --video-track FILE      auto-read resolution, fps, ROI, and jointly fit start/duration/easing from P1 video-track.json
     --ui-motion FILE        auto-generate editable scaleX/scaleY or clip-path/beam animation from P4-2 ui-motion.json
     --timeline-mode MODE    for --ui-motion: shot-local (default, localTimeMs = sourceTimeMs - activeShot.startMs) | full-video
@@ -797,9 +852,10 @@ hyperframes-export.ts — local HyperFrames HTML + GSAP generator and verificati
     --source-note TEXT      provenance note recorded in motion-manifest.json
 
   bun hyperframes-export.ts verify --project <project-dir> --out <verify-dir> [options]
-    --ref-frames DIR        reference PNG frames dir (required for motion.v1; optional for ui-motion.v1)
+    --ref-frames DIR        reference PNG frames dir (required for motion.v1; optional for ui-motion.v1 / motion-scene.v1)
     --ref-track FILE        reference track.json for motion.v1 (without it, marks self-consistency-only)
     --ref-ui-ground-truth F independent reference JSON (reanimate.ui-motion.reference.v1) for ui-motion.v1
+    --ref-motion FILE       independent truth JSON (reanimate.motion-fixture.v1) for motion-scene.v1 (without it, marks SELF-ONLY)
     --selector CSS          tracked selector name, default "#dot"
     --recolor-color HEX     also re-render a color-replaced variant and re-test trajectory vs pixel diff
     --recolor-bg HEX        optional background color for the recolored variant
@@ -2543,6 +2599,377 @@ function evaluateUiMotionVariant(opts: {
   );
 }
 
+function buildFittedCurveEvalScene(rawScene: any) {
+  if (!rawScene || rawScene.schema !== "reanimate.motion-scene.v1") return null;
+  const clone = structuredClone(rawScene);
+  for (const tid of Object.keys(clone.targets || {})) {
+    const tDoc = clone.targets[tid];
+    const curves = tDoc?.curves;
+    if (!curves || !Array.isArray(tDoc.observations)) continue;
+    const byFrame = (c: any) => {
+      const m = new Map<number, number>();
+      for (const s of c?.sampled || []) m.set(Number(s.frame), Number(s.value));
+      return m;
+    };
+    const mx = byFrame(curves.x);
+    const my = byFrame(curves.y);
+    const ms = byFrame(curves.scale);
+    const ma = byFrame(curves.angleDeg);
+    const useLocal = curves.coordinateBasis === "local";
+    for (const o of tDoc.observations) {
+      if (o.status !== "tracked") continue;
+      const f = Number(o.frame);
+      const targetPose = useLocal && o.local ? o.local : o.screen;
+      if (!targetPose) continue;
+      if (mx.has(f)) targetPose.x = mx.get(f);
+      if (my.has(f)) targetPose.y = my.get(f);
+      if (ms.has(f)) targetPose.scale = ms.get(f);
+      if (ma.has(f) && o.validity?.angle !== false) targetPose.angleDeg = ma.get(f);
+    }
+  }
+  return clone;
+}
+
+function evaluateMotionSceneVariant(opts: {
+  name: string;
+  projectDir: string;
+  manifest: any;
+  refFrames?: string;
+  refMotionTruth?: any | null;
+  outDir: string;
+  hf: { cmd: string; prefix: string[]; version: string };
+  bun: string;
+  workers: number;
+  skipCheck: boolean;
+  timeouts: StageTimeouts;
+  compareMode: "full" | "preview";
+  diffMode: "none" | "worst" | "all";
+  variables?: Record<string, any>;
+}) {
+  const ws = prepareVariantWorkspace(opts.outDir);
+  const workDir = ws.workDir;
+  const attachArtifacts = (res: any, videoPath?: string) => {
+    finalizeVariantWorkspace(ws);
+    return {
+      ...res,
+      artifacts: {
+        variantDir: ws.variantDir,
+        workDir: ws.workDir,
+        isolatedRun: ws.isolatedRun,
+        renderVideo: videoPath && existsSync(videoPath) ? videoPath : null,
+      },
+    };
+  };
+
+  const fps = opts.manifest.timebase.fps;
+  const theme = opts.variables ? { ...opts.manifest.theme, ...opts.variables } : opts.manifest.theme;
+  const stageTimingsMs: Record<string, number> = {};
+  const stages = createInitialStages(opts.timeouts, opts.compareMode);
+
+  // 1. Preflight check
+  let checkStatus: CheckStatus = "skipped";
+  if (opts.skipCheck) {
+    stages.check = { status: "skipped", elapsedMs: 0, timeoutMs: opts.timeouts.checkMs };
+  } else {
+    const checkRun = runCommandDetailed(
+      opts.hf.cmd,
+      [...opts.hf.prefix, "check", "--no-craft", "--no-contrast", "--no-browser-gpu", "--json", opts.projectDir],
+      opts.projectDir,
+      `hyperframes check (${opts.name})`,
+      opts.timeouts.checkMs
+    );
+    stageTimingsMs.check = checkRun.elapsedMs;
+    if (!checkRun.ok) {
+      if (checkRun.timedOut) {
+        const tVar = buildPreflightTimeoutVariant({
+          name: opts.name,
+          theme,
+          hyperframesVersion: opts.hf.version,
+          checkError: checkRun.errorMessage || "preflight check timed out",
+          timeouts: opts.timeouts,
+          compareMode: opts.compareMode,
+          elapsedMs: checkRun.elapsedMs,
+        });
+        return attachArtifacts({
+          ...tVar,
+          motionSceneComparison: {
+            verificationMode: "not_run" as const,
+            referenceMatchStatus: "not_run" as const,
+            blockedBy: "check_timeout",
+            passMotionScene: null,
+            failReasons: [`preflight check timed out (${checkRun.errorMessage}); render and re-track were not executed`],
+          },
+        });
+      }
+      const detail = `${checkRun.stderr}\n${checkRun.stdout}`.trim() || checkRun.errorMessage || "preflight check failed";
+      const failVar = buildPreflightFailedVariant({
+        name: opts.name,
+        theme,
+        hyperframesVersion: opts.hf.version,
+        checkError: detail,
+        timeouts: opts.timeouts,
+        compareMode: opts.compareMode,
+        elapsedMs: checkRun.elapsedMs,
+      });
+      return attachArtifacts({
+        ...failVar,
+        motionSceneComparison: {
+          verificationMode: "unverified_preflight_failed" as const,
+          referenceMatchStatus: "unverified_preflight_failed" as const,
+          passMotionScene: null,
+          failReasons: ["preflight check failed; render and motion-scene re-tracking were not executed"],
+        },
+      });
+    }
+    checkStatus = "passed";
+    stages.check = { status: "passed", elapsedMs: checkRun.elapsedMs, timeoutMs: opts.timeouts.checkMs };
+  }
+  const checkPassed = checkStatusToPassed(checkStatus);
+
+  // 2. Render locally to render.mp4
+  const videoPath = join(workDir, "render.mp4");
+  const renderArgs = [
+    ...opts.hf.prefix,
+    "render",
+    opts.projectDir,
+    "--fps", String(fps),
+    "--workers", String(opts.workers),
+    "--no-browser-gpu",
+    "--quiet",
+    "--output", videoPath,
+  ];
+  if (opts.variables) {
+    const varsFile = join(workDir, "variables.json");
+    writeJson(varsFile, opts.variables);
+    ws.registerFile(varsFile);
+    renderArgs.push("--variables-file", varsFile);
+  }
+  const renderRun = runCommandDetailed(
+    opts.hf.cmd,
+    renderArgs,
+    opts.projectDir,
+    `hyperframes render (${opts.name})`,
+    opts.timeouts.renderMs
+  );
+  stageTimingsMs.render = renderRun.elapsedMs;
+  ws.registerFile(videoPath);
+  if (!renderRun.ok) {
+    stages.render = {
+      status: renderRun.timedOut ? "timeout" : "failed",
+      elapsedMs: renderRun.elapsedMs,
+      timeoutMs: opts.timeouts.renderMs,
+      error: renderRun.errorMessage,
+    };
+    if (renderRun.timedOut) {
+      return attachArtifacts({
+        variant: opts.name,
+        theme,
+        hyperframesVersion: opts.hf.version,
+        checkStatus,
+        checkPassed,
+        renderStatus: "UNVERIFIED_TIMEOUT" as const,
+        renderError: renderRun.errorMessage,
+        framesRendered: 0,
+        stageTimingsMs,
+        stages,
+        pixelComparison: {
+          status: "not_run" as const,
+          blockedBy: "render_timeout",
+          mode: opts.compareMode,
+          isPreview: opts.compareMode === "preview",
+          formalAcceptanceEligible: false,
+          rawOffset0: null,
+          autoAligned: null,
+        },
+        motionSceneComparison: {
+          verificationMode: "not_run" as const,
+          referenceMatchStatus: "not_run" as const,
+          blockedBy: "render_timeout",
+          passMotionScene: null,
+          failReasons: [`UNVERIFIED_TIMEOUT: ${renderRun.errorMessage || "render timed out"}`],
+        },
+      });
+    }
+    finalizeVariantWorkspace(ws);
+    throw new Error(renderRun.errorMessage || `hyperframes render failed for ${opts.name}`);
+  }
+  if (!existsSync(videoPath)) {
+    finalizeVariantWorkspace(ws);
+    throw new Error(`render.mp4 missing for ${opts.name}`);
+  }
+  stages.render = { status: "passed", elapsedMs: renderRun.elapsedMs, timeoutMs: opts.timeouts.renderMs };
+
+  // 3 & 4. Optional pixel comparison (separated from motion error; never blocks re-tracking!)
+  const pixelComparison = runPixelComparisonStages({
+    name: opts.name,
+    videoPath,
+    refFrames: opts.refFrames,
+    fps,
+    outDir: workDir,
+    ws,
+    bun: opts.bun,
+    timeouts: opts.timeouts,
+    compareMode: opts.compareMode,
+    diffMode: opts.diffMode,
+    stages,
+    stageTimingsMs,
+  });
+
+  // 5. Independently re-track rendered video using ONLY manifest-exported target ROIs (NEVER truth.json!)
+  const retrackTargetsPath = join(workDir, "retrack-targets.json");
+  writeJson(retrackTargetsPath, {
+    schema: "reanimate.targets.v1",
+    targets: (opts.manifest.targets || []).map((t: any) => ({
+      id: t.id,
+      initFrame: Number(t.initFrame ?? 0),
+      roi: t.roi,
+    })),
+  });
+  ws.registerFile(retrackTargetsPath);
+
+  const retrackDir = join(workDir, "retracked");
+  const trackRun = runCommandDetailed(
+    opts.bun,
+    [
+      join(SCRIPTS_DIR, "track-video.ts"),
+      "--in", videoPath,
+      "--targets", retrackTargetsPath,
+      "--motion", "similarity",
+      "--camera", "auto",
+      "--out", retrackDir,
+    ],
+    workDir,
+    `track-video.ts motion-scene re-track (${opts.name})`,
+    opts.timeouts.trackMs
+  );
+  stageTimingsMs.track = trackRun.elapsedMs;
+  const retrackedScenePath = join(retrackDir, "motion-scene.json");
+  ws.registerFile(retrackedScenePath);
+
+  if (!trackRun.ok || !existsSync(retrackedScenePath)) {
+    stages.track = {
+      status: trackRun.timedOut ? "timeout" : "failed",
+      elapsedMs: trackRun.elapsedMs,
+      timeoutMs: opts.timeouts.trackMs,
+      error: trackRun.errorMessage,
+    };
+    stages.easing = { status: "not_run", elapsedMs: null, timeoutMs: opts.timeouts.easingMs };
+    return attachArtifacts(
+      {
+        variant: opts.name,
+        theme,
+        hyperframesVersion: opts.hf.version,
+        checkStatus,
+        checkPassed,
+        renderStatus: "rendered" as const,
+        framesRendered: 0,
+        stageTimingsMs,
+        stages,
+        pixelComparison,
+        motionSceneComparison: {
+          verificationMode: trackRun.timedOut ? ("UNVERIFIED_TIMEOUT" as const) : ("failed" as const),
+          referenceMatchStatus: trackRun.timedOut ? ("UNVERIFIED_TIMEOUT" as const) : ("failed" as const),
+          passMotionScene: null,
+          failReasons: [trackRun.errorMessage || "motion-scene re-tracking failed"],
+        },
+      },
+      videoPath
+    );
+  }
+  stages.track = { status: "passed", elapsedMs: trackRun.elapsedMs, timeoutMs: opts.timeouts.trackMs };
+  stages.easing = { status: "passed", elapsedMs: 0, timeoutMs: opts.timeouts.easingMs };
+
+  const renderedScene = readJson(retrackedScenePath);
+  const assetMode = opts.manifest.provenance?.assetMode || "procedural-geometric-proxy";
+
+  // 6. Score rawObserved, fittedCurves, and renderedRetrack separately (or SELF-ONLY if no --ref-motion)
+  if (!opts.refMotionTruth) {
+    const renderedSummaryTargets = Object.entries<any>(renderedScene.targets || {})
+      .map(([id, td]) => `${id}:${(td.summary?.activeShotCoverage * 100).toFixed(1)}%`)
+      .join(", ");
+    return attachArtifacts(
+      {
+        variant: opts.name,
+        theme,
+        hyperframesVersion: opts.hf.version,
+        checkStatus,
+        checkPassed,
+        renderStatus: "rendered" as const,
+        framesRendered: renderedScene.video?.frameCount ?? 0,
+        stageTimingsMs,
+        stages,
+        pixelComparison,
+        motionSceneComparison: {
+          verificationMode: "self-consistency-only" as const,
+          referenceMatchStatus: "unverified_no_ref_motion" as const,
+          assetMode,
+          renderedCameraStatus: renderedScene.camera?.status ?? "unknown",
+          renderedSummaryTargets,
+          rawObserved: null,
+          fittedCurves: null,
+          renderedRetrack: null,
+          passMotionScene: null,
+          failReasons: [
+            "no independent --ref-motion provided: reporting SELF-ONLY (cannot report independent reference PASS)",
+          ],
+        },
+      },
+      videoPath
+    );
+  }
+
+  const truth = opts.refMotionTruth;
+  const truthHasBounce = (truth.frames || []).length > 35 &&
+    (truth.frames[0]?.objects || []).some((o: any, idx: number) => {
+      const scales = truth.frames.map((f: any) => Number(f.objects?.[idx]?.screen?.scale ?? 1));
+      return Math.min(...scales) < 0.9 && Math.max(...scales) > 1.03;
+    });
+  const evalOpts = {
+    requireCameraCheck: true,
+    requireBounceCheck: truthHasBounce,
+  };
+
+  let rawObservedEval = null;
+  let fittedCurvesEval = null;
+  const origSceneFile = opts.manifest.provenance?.motionSceneFile;
+  if (origSceneFile && existsSync(origSceneFile)) {
+    try {
+      const origScene = readJson(origSceneFile);
+      rawObservedEval = evaluateMotionSceneAgainstTruth(origScene, truth, evalOpts);
+      const fittedDoc = buildFittedCurveEvalScene(origScene);
+      if (fittedDoc) fittedCurvesEval = evaluateMotionSceneAgainstTruth(fittedDoc, truth, evalOpts);
+    } catch {}
+  }
+
+  const renderedRetrackEval = evaluateMotionSceneAgainstTruth(renderedScene, truth, evalOpts);
+
+  return attachArtifacts(
+    {
+      variant: opts.name,
+      theme,
+      hyperframesVersion: opts.hf.version,
+      checkStatus,
+      checkPassed,
+      renderStatus: "rendered" as const,
+      framesRendered: renderedScene.video?.frameCount ?? 0,
+      stageTimingsMs,
+      stages,
+      pixelComparison,
+      motionSceneComparison: {
+        verificationMode: "independent-reference-match" as const,
+        referenceMatchStatus: renderedRetrackEval.pass ? ("pass" as const) : ("fail" as const),
+        assetMode,
+        rawObserved: rawObservedEval,
+        fittedCurves: fittedCurvesEval,
+        renderedRetrack: renderedRetrackEval,
+        passMotionScene: renderedRetrackEval.pass,
+        failReasons: renderedRetrackEval.failReasons,
+      },
+    },
+    videoPath
+  );
+}
+
 if (import.meta.main) {
   const a = parseArgs(process.argv.slice(2));
   const cmd = a._[0];
@@ -2551,7 +2978,19 @@ if (import.meta.main) {
   if (cmd === "generate") {
     if (!a.out) usage(HELP);
     const outDir = abs(String(a.out));
-    if (a["ui-motion"]) {
+    if (a["motion-scene"]) {
+      const msFile = abs(String(a["motion-scene"]));
+      const sceneDoc = readJson(msFile);
+      const manifest = writeMotionSceneHyperframesProject(outDir, sceneDoc, {
+        compositionId: String(a.id || "main"),
+        bgColor: a.bg ? String(a.bg) : undefined,
+        amplitudeScale: a["amplitude-scale"] !== undefined ? num(a["amplitude-scale"], 1.0) : 1.0,
+        sourceNote: a["source-note"] ? String(a["source-note"]) : undefined,
+        motionSceneFile: String(a["motion-scene"]),
+        texturedBackground: a["textured-bg"] === "true" ? true : a["textured-bg"] === "false" ? false : undefined,
+      });
+      console.log(JSON.stringify({ out: outDir, html: join(outDir, "index.html"), manifest: join(outDir, "motion-manifest.json"), spec: manifest }, null, 2));
+    } else if (a["ui-motion"]) {
       const uiFile = abs(String(a["ui-motion"]));
       const um = readJson(uiFile);
       const timelineModeRaw = String(a["timeline-mode"] || "shot-local").toLowerCase();
@@ -2673,6 +3112,7 @@ if (import.meta.main) {
     const refFrames = a["ref-frames"] ? abs(String(a["ref-frames"])) : undefined;
     const refTrack = a["ref-track"] ? abs(String(a["ref-track"])) : undefined;
     const refUiGroundTruthPath = a["ref-ui-ground-truth"] ? abs(String(a["ref-ui-ground-truth"])) : undefined;
+    const refMotionPath = a["ref-motion"] ? abs(String(a["ref-motion"])) : undefined;
     const hyperframesExplicit = a.hyperframes ? String(a.hyperframes) : undefined;
     const plannedVariants = a["recolor-color"] || a["recolor-bg"] ? ["original", "recolored"] : ["original"];
 
@@ -2685,6 +3125,7 @@ if (import.meta.main) {
         { label: "--ref-frames", path: refFrames },
         { label: "--ref-track", path: refTrack },
         { label: "--ref-ui-ground-truth", path: refUiGroundTruthPath },
+        { label: "--ref-motion", path: refMotionPath },
         { label: "--hyperframes", path: hyperframesExplicit && existsSync(hyperframesExplicit) ? abs(hyperframesExplicit) : undefined },
       ],
     });
@@ -2694,9 +3135,11 @@ if (import.meta.main) {
     const manifest = readJson(manifestPath);
     const manifestSchema = String(manifest.schema || "reanimate.hyperframes.manifest.v1");
     const isUiMotionManifest = manifestSchema === "reanimate.hyperframes.ui-motion.manifest.v1";
-    if (!isUiMotionManifest && !refFrames) usage(HELP);
+    const isMotionSceneManifest = manifestSchema === "reanimate.hyperframes.motion-scene.manifest.v1";
+    if (!isUiMotionManifest && !isMotionSceneManifest && !refFrames) usage(HELP);
 
     const independentUiRef: IndependentUiReference | null = refUiGroundTruthPath ? readJson(refUiGroundTruthPath) : null;
+    const independentMotionRef: any | null = refMotionPath ? readJson(refMotionPath) : null;
 
     const outDir = ensureDir(outDirRaw);
     cleanManagedReportFiles(outDir);
@@ -2747,7 +3190,52 @@ if (import.meta.main) {
     };
 
     let variants: any[];
-    if (isUiMotionManifest) {
+    if (isMotionSceneManifest) {
+      const baseline = evaluateMotionSceneVariant({
+        name: "original",
+        projectDir,
+        manifest,
+        refFrames,
+        refMotionTruth: independentMotionRef,
+        outDir: join(outDir, "original"),
+        hf,
+        bun,
+        workers,
+        skipCheck,
+        timeouts,
+        compareMode,
+        diffMode,
+      });
+      variants = [baseline];
+      if (baseline.checkStatus !== "failed" && baseline.checkStatus !== "timeout" && baseline.renderStatus === "rendered" && (a["recolor-color"] || a["recolor-bg"])) {
+        const recoloredVars: Record<string, any> = {
+          bgColor: String(a["recolor-bg"] || manifest.theme.background),
+          amplitudeScale: manifest.theme.amplitudeScale ?? 1.0,
+        };
+        const firstT = (manifest.targets || [])[0];
+        if (firstT && a["recolor-color"]) {
+          recoloredVars[`color_${String(firstT.id).replace(/[^a-zA-Z0-9_-]/g, "_")}`] = String(a["recolor-color"]);
+        }
+        variants.push(
+          evaluateMotionSceneVariant({
+            name: "recolored",
+            projectDir,
+            manifest,
+            refFrames,
+            refMotionTruth: independentMotionRef,
+            outDir: join(outDir, "recolored"),
+            hf,
+            bun,
+            workers,
+            skipCheck: true,
+            timeouts,
+            compareMode,
+            diffMode,
+            variables: recoloredVars,
+          })
+        );
+      }
+    } else if (isUiMotionManifest) {
       const baseline = evaluateUiMotionVariant({
         name: "original",
         projectDir,
@@ -2886,7 +3374,7 @@ if (import.meta.main) {
       isPreviewCompare: compareMode === "preview",
       formalPixelAcceptanceEligible: compareMode === "full",
       diffMode,
-      thresholds: isUiMotionManifest ? uiThresholds : thresholds,
+      thresholds: isMotionSceneManifest ? DEFAULT_MOTION_SCENE_THRESHOLDS : isUiMotionManifest ? uiThresholds : thresholds,
       variants,
     };
     writeJson(join(outDir, "verification-report.json"), summaryReport);

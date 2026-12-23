@@ -2,7 +2,9 @@
 
 目标是让 Windows 上的 Antigravity 能在本地采集、测量和验证动效，最后把已验证的参数交给 HyperFrames。先跑通一段可重复的动画，再接入真实项目。
 
-## 给 Antigravity 的任务
+> **PR #3 实施入口**　请先读 [缩放、旋转、按压回弹、镜头补偿与多目标跟踪](ANTIGRAVITY-PR3.md)。下文的旧分支与里程碑仅供历史回归参考。
+
+## 给 Antigravity 的任务（历史记录）
 
 > 读取本文和 `skills/reanimate/SKILL.md`。检查当前分支、远端及未提交修改，在 `feat/baoliba-motion-verification` 上接着做。先完成 P0 的 Windows 安装、真实浏览器回归和证据记录。逐项修复实测问题，保留原有 Bun 命令与输出兼容性。P0 通过后再按顺序做 P1、P2。每个阶段单独提交，更新本文的验收表，向 BaoLiba 的同一 PR 推送。不要推到原作者仓库，不合并 main。未运行项目标为未验证，给出原因和复跑命令。
 
