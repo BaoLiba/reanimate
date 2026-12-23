@@ -182,53 +182,39 @@ export function validateVerifyPaths(opts: {
   }
 }
 
-function collectFilesAndDirsRelative(rootDir: string): { files: string[]; dirs: string[] } {
-  const files: string[] = [];
-  const dirs: string[] = [];
-  if (!existsSync(rootDir)) return { files, dirs };
-  const walk = (cur: string) => {
-    for (const entry of readdirSync(cur)) {
-      if (cur === rootDir && entry === ARTIFACT_MANIFEST_NAME) continue;
-      const full = join(cur, entry);
-      const rel = relative(rootDir, full);
-      const st = lstatSync(full);
-      if (st.isDirectory() && !st.isSymbolicLink()) {
-        dirs.push(rel);
-        walk(full);
-      } else {
-        files.push(rel);
-      }
-    }
-  };
-  walk(rootDir);
-  return { files, dirs };
-}
-
 function isStrictlyInside(baseDir: string, candidate: string): boolean {
   const rel = relative(baseDir, candidate);
   return Boolean(rel) && !rel.startsWith("..") && !rel.startsWith(sep) && !/^[a-zA-Z]:/.test(rel);
 }
 
-/**
- * P4-B06 safe variant workspace preparation:
- * - Cleans ONLY files explicitly recorded in `.reanimate-artifacts.json` from a prior Reanimate run.
- * - NEVER recursively deletes unowned/user directories or files.
- * - If any managed subpath still exists with unowned user files (e.g. user files inside `frames/`),
- *   automatically isolates this run into `<variantDir>/.reanimate-runs/<runId>` so user files remain untouched.
- */
-function prepareVariantWorkspace(variantDir: string): {
+export interface VariantWorkspace {
   variantDir: string;
   workDir: string;
   isolatedRun: boolean;
   runId: string;
-  preExistingFiles: Set<string>;
-} {
+  registeredFiles: Set<string>;
+  registerFile: (absPath: string) => void;
+}
+
+/**
+ * P4-B06 safe variant workspace preparation:
+ * - Cleans ONLY files explicitly registered in `.reanimate-artifacts.json` by a prior Reanimate run.
+ * - NEVER uses before/after directory diffs to guess ownership (concurrent user/agent files are never adopted).
+ * - NEVER recursively deletes unowned/user directories or files.
+ * - If any managed subpath still exists with unowned user files (e.g. user files inside `frames/`),
+ *   automatically isolates this run into `<variantDir>/.reanimate-runs/<runId>` so user files remain untouched.
+ */
+function prepareVariantWorkspace(variantDir: string): VariantWorkspace {
   ensureDir(variantDir);
   const manifestPath = join(variantDir, ARTIFACT_MANIFEST_NAME);
   if (existsSync(manifestPath)) {
     try {
       const prev = readJson(manifestPath);
-      if (prev && prev.schema === "reanimate.verify.artifacts.v1" && Array.isArray(prev.files)) {
+      const validSchema =
+        prev &&
+        (prev.schema === "reanimate.verify.artifacts.v2" || prev.schema === "reanimate.verify.artifacts.v1") &&
+        Array.isArray(prev.files);
+      if (validSchema) {
         for (const relFile of prev.files) {
           if (typeof relFile !== "string" || !relFile) continue;
           const target = resolve(variantDir, relFile);
@@ -251,7 +237,6 @@ function prepareVariantWorkspace(variantDir: string): {
             }
           } catch {}
         }
-        // Also prune .reanimate-runs container if now completely empty
         const runsRoot = join(variantDir, ".reanimate-runs");
         if (existsSync(runsRoot)) {
           try {
@@ -271,25 +256,82 @@ function prepareVariantWorkspace(variantDir: string): {
   const hasUnownedManagedCollision = MANAGED_VARIANT_SUBPATHS.some((name) => existsSync(join(variantDir, name)));
   const workDir = hasUnownedManagedCollision ? join(variantDir, ".reanimate-runs", runId) : variantDir;
   ensureDir(workDir);
-  const preExistingFiles = new Set(collectFilesAndDirsRelative(variantDir).files);
+
+  const registeredFiles = new Set<string>();
+  const registerFile = (absPath: string) => {
+    const resolved = resolve(absPath);
+    if (!isStrictlyInside(variantDir, resolved) || !existsSync(resolved)) return;
+    try {
+      const st = lstatSync(resolved);
+      if (!st.isDirectory()) {
+        registeredFiles.add(relative(variantDir, resolved));
+      }
+    } catch {}
+  };
+
   return {
     variantDir,
     workDir,
     isolatedRun: hasUnownedManagedCollision,
     runId,
-    preExistingFiles,
+    registeredFiles,
+    registerFile,
   };
 }
 
-function finalizeVariantWorkspace(ws: {
-  variantDir: string;
-  workDir: string;
-  isolatedRun: boolean;
-  runId: string;
-  preExistingFiles: Set<string>;
-}) {
-  const after = collectFilesAndDirsRelative(ws.variantDir);
-  const createdFiles = after.files.filter((f) => !ws.preExistingFiles.has(f));
+function registerFramesOutputs(ws: VariantWorkspace, framesDir: string) {
+  const metaPath = join(framesDir, "frames.json");
+  let count = 0;
+  if (existsSync(metaPath)) {
+    ws.registerFile(metaPath);
+    try {
+      const meta = readJson(metaPath);
+      if (typeof meta?.count === "number" && meta.count > 0) count = Math.floor(meta.count);
+    } catch {}
+  }
+  if (count > 0) {
+    for (let i = 1; i <= count; i++) {
+      ws.registerFile(join(framesDir, `${String(i).padStart(4, "0")}.png`));
+    }
+  } else {
+    // Partial timeout fallback: register only contiguous 1-based %04d.png files actually emitted by ffmpeg
+    for (let i = 1; i <= 100000; i++) {
+      const p = join(framesDir, `${String(i).padStart(4, "0")}.png`);
+      if (!existsSync(p)) break;
+      ws.registerFile(p);
+    }
+  }
+}
+
+function registerCompareOutputs(ws: VariantWorkspace, cmpDir: string, diffMode: "none" | "worst" | "all") {
+  const repPath = join(cmpDir, "report.json");
+  const mdPath = join(cmpDir, "report.md");
+  ws.registerFile(repPath);
+  ws.registerFile(mdPath);
+  if (diffMode !== "none" && existsSync(repPath)) {
+    try {
+      const rep = readJson(repPath);
+      const frames: any[] = Array.isArray(rep?.frames) ? rep.frames : [];
+      const diffDir = join(cmpDir, "diff");
+      const diffCount = typeof rep?.diffFilesWritten === "number" ? rep.diffFilesWritten : 0;
+      if (diffCount > 0 && existsSync(diffDir)) {
+        const compared = frames.filter((f) => typeof f?.mismatch === "number");
+        const candidates =
+          diffMode === "all"
+            ? compared
+            : [...compared].sort((a, b) => b.mismatch - a.mismatch).slice(0, diffCount);
+        for (const f of candidates) {
+          if (typeof f?.i === "number") {
+            ws.registerFile(join(diffDir, `${String(f.i).padStart(4, "0")}.png`));
+          }
+        }
+      }
+    } catch {}
+  }
+}
+
+function finalizeVariantWorkspace(ws: VariantWorkspace) {
+  const createdFiles = [...ws.registeredFiles].sort();
   const createdDirSet = new Set<string>();
   for (const f of createdFiles) {
     let cur = dirname(f);
@@ -301,17 +343,23 @@ function finalizeVariantWorkspace(ws: {
     }
   }
   if (ws.isolatedRun) {
-    const relWork = relative(ws.variantDir, ws.workDir);
-    if (relWork && relWork !== ".") createdDirSet.add(relWork);
+    let cur = relative(ws.variantDir, ws.workDir);
+    while (cur && cur !== "." && cur !== sep) {
+      createdDirSet.add(cur);
+      const next = dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
   }
   if (createdFiles.length > 0 || createdDirSet.size > 0) {
     writeJson(join(ws.variantDir, ARTIFACT_MANIFEST_NAME), {
-      schema: "reanimate.verify.artifacts.v1",
+      schema: "reanimate.verify.artifacts.v2",
+      ownershipMode: "explicit-registered-outputs",
       runId: ws.runId,
       isolatedRun: ws.isolatedRun,
       workDirRel: relative(ws.variantDir, ws.workDir) || ".",
       files: createdFiles,
-      dirs: [...createdDirSet],
+      dirs: [...createdDirSet].sort(),
     });
   }
 }
@@ -1635,6 +1683,7 @@ function runPixelComparisonStages(opts: {
   refFrames?: string;
   fps: number;
   outDir: string;
+  ws: VariantWorkspace;
   bun: string;
   timeouts: StageTimeouts;
   compareMode: "full" | "preview";
@@ -1672,6 +1721,7 @@ function runPixelComparisonStages(opts: {
     opts.timeouts.framesMs
   );
   opts.stageTimingsMs.frames = framesRun.elapsedMs;
+  registerFramesOutputs(opts.ws, framesDir);
 
   if (!framesRun.ok) {
     opts.stages.frames = {
@@ -1729,6 +1779,8 @@ function runPixelComparisonStages(opts: {
     opts.timeouts.compareMs
   );
   opts.stageTimingsMs.compare = cmpRun.elapsedMs;
+  registerCompareOutputs(opts.ws, cmpRawDir, opts.diffMode);
+  registerCompareOutputs(opts.ws, cmpAutoDir, opts.diffMode === "all" ? "none" : opts.diffMode);
   if (!cmpRun.ok) {
     opts.stages.compare = {
       status: cmpRun.timedOut ? "timeout" : "failed",
@@ -1905,6 +1957,7 @@ function evaluateVariant(opts: {
   if (opts.variables) {
     const varsFile = join(workDir, "variables.json");
     writeJson(varsFile, opts.variables);
+    ws.registerFile(varsFile);
     renderArgs.push("--variables-file", varsFile);
   }
   const renderRun = runCommandDetailed(
@@ -1915,6 +1968,7 @@ function evaluateVariant(opts: {
     opts.timeouts.renderMs
   );
   stageTimingsMs.render = renderRun.elapsedMs;
+  ws.registerFile(videoPath);
   if (!renderRun.ok) {
     stages.render = {
       status: renderRun.timedOut ? "timeout" : "failed",
@@ -1971,6 +2025,7 @@ function evaluateVariant(opts: {
     refFrames: opts.refFrames,
     fps,
     outDir: workDir,
+    ws,
     bun: opts.bun,
     timeouts: opts.timeouts,
     compareMode: opts.compareMode,
@@ -1996,6 +2051,17 @@ function evaluateVariant(opts: {
     opts.timeouts.trackMs
   );
   stageTimingsMs.track = trackRun.elapsedMs;
+  ws.registerFile(join(trackDir, "video-track.json"));
+  ws.registerFile(join(trackDir, "track.json"));
+  ws.registerFile(join(trackDir, "series-x.json"));
+  if (trackRun.ok && trackRun.stdout) {
+    try {
+      const trkOut = JSON.parse(trackRun.stdout);
+      for (const k of ["videoTrackFile", "trackFile", "seriesFile"]) {
+        if (typeof trkOut?.[k] === "string") ws.registerFile(trkOut[k]);
+      }
+    } catch {}
+  }
   if (!trackRun.ok) {
     stages.track = {
       status: trackRun.timedOut ? "timeout" : "failed",
@@ -2305,6 +2371,7 @@ function evaluateUiMotionVariant(opts: {
   if (opts.variables) {
     const varsFile = join(workDir, "variables.json");
     writeJson(varsFile, opts.variables);
+    ws.registerFile(varsFile);
     renderArgs.push("--variables-file", varsFile);
   }
   const renderRun = runCommandDetailed(
@@ -2315,6 +2382,7 @@ function evaluateUiMotionVariant(opts: {
     opts.timeouts.renderMs
   );
   stageTimingsMs.render = renderRun.elapsedMs;
+  ws.registerFile(videoPath);
   if (!renderRun.ok) {
     stages.render = {
       status: renderRun.timedOut ? "timeout" : "failed",
@@ -2370,6 +2438,7 @@ function evaluateUiMotionVariant(opts: {
     refFrames: opts.refFrames,
     fps,
     outDir: workDir,
+    ws,
     bun: opts.bun,
     timeouts: opts.timeouts,
     compareMode: opts.compareMode,
@@ -2402,6 +2471,17 @@ function evaluateUiMotionVariant(opts: {
     opts.timeouts.trackMs
   );
   stageTimingsMs.track = analyzeRun.elapsedMs;
+  ws.registerFile(join(uiAnalysisDir, "ui-motion.json"));
+  ws.registerFile(join(uiAnalysisDir, "series-front.json"));
+  ws.registerFile(join(uiAnalysisDir, "series-front-local.json"));
+  if (analyzeRun.ok && analyzeRun.stdout) {
+    try {
+      const anOut = JSON.parse(analyzeRun.stdout);
+      for (const k of ["uiMotionFile", "seriesFile", "seriesLocalFile"]) {
+        if (typeof anOut?.[k] === "string") ws.registerFile(anOut[k]);
+      }
+    } catch {}
+  }
   if (!analyzeRun.ok) {
     stages.track = {
       status: analyzeRun.timedOut ? "timeout" : "failed",

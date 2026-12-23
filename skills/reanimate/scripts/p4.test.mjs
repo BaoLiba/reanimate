@@ -1453,3 +1453,124 @@ process.exit(1);
     /Path conflict \(P4-B06\)/
   );
 });
+
+test("P4-B06 ownership: files created BEFORE or DURING verification by user/other agent are never registered or deleted on reuse", (t) => {
+  assert.ok(PY, "OpenCV + numpy required for P4-B06 ownership regression");
+  const root = mkdtempSync(join(tmpdir(), "reanimate p4-b06 own "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const sha256File = (p) => createHash("sha256").update(readFileSync(p)).digest("hex");
+
+  // Build real 20-frame dot video + ref frames + ref track + project
+  const refVid = join(root, "dot20.avi");
+  const refFrames = join(root, "ref-frames");
+  mkdirSync(refFrames);
+  const pyGen = `
+import cv2, os, numpy as np
+out = cv2.VideoWriter(r"${refVid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (320, 180))
+for i in range(20):
+    img = np.full((180, 320, 3), (54, 37, 24), dtype=np.uint8)
+    u = max(0.0, min(1.0, (i - 3) / 12.0))
+    cx = int(round(40 + 200 * u))
+    cv2.circle(img, (cx, 90), 20, (89, 186, 255), -1)
+    out.write(img)
+    cv2.imwrite(os.path.join(r"${refFrames}", f"{i:04d}.png"), img)
+out.release()
+`;
+  const gen = spawnSync(PY.cmd, [...PY.prefix, "-c", pyGen], { encoding: "utf8" });
+  assert.equal(gen.status, 0, gen.stderr);
+
+  const trkRef = join(root, "ref-trk");
+  const tr = runBun("track-video.ts", ["--in", refVid, "--roi", "20,70,40,40", "--out", trkRef, "--selector", "#dot", "--prop", "x"]);
+  assert.equal(tr.status, 0, tr.stderr);
+
+  const projDir = join(root, "proj");
+  const gp = runBun("hyperframes-export.ts", [
+    "generate", "--out", projDir, "--video-track", join(trkRef, "video-track.json"),
+    "--start-ms", "120", "--motion-duration-ms", "480", "--dx", "200", "--dy", "0", "--ease", "linear",
+  ]);
+  assert.equal(gp.status, 0, gp.stderr);
+
+  // Prepare output dir and create User File #1 BEFORE verification starts
+  const outDir = join(root, "ver-concurrent");
+  const origVariantDir = join(outDir, "original");
+  mkdirSync(origVariantDir, { recursive: true });
+  const userBeforePath = join(origVariantDir, "user-before-run.txt");
+  writeFileSync(userBeforePath, "created by user BEFORE verify run\n", "utf8");
+  const userBeforeHash = sha256File(userBeforePath);
+
+  // User File #2 will be written DURING verify execution (simulating a concurrent user or peer agent!)
+  const userDuringPath = join(origVariantDir, "peer-agent-during-run.txt");
+  const userDuringContent = "created by peer agent DURING verify execution\n";
+
+  // Stub hyperframes CLI that drops peer-agent-during-run.txt inside <out>/original/ during render
+  const stubDropDuringRun = join(root, "stub-drop-during.mjs");
+  writeFileSync(
+    stubDropDuringRun,
+    `import { copyFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("0.0.0-stub"); process.exit(0); }
+if (args[0] === "check") { console.log(JSON.stringify({ ok: true })); process.exit(0); }
+if (args[0] === "render") {
+  const idx = args.indexOf("--output");
+  copyFileSync(${JSON.stringify(refVid)}, args[idx + 1]);
+  // Simulate another agent or user writing a new file into <out>/original/ WHILE verify is running!
+  writeFileSync(${JSON.stringify(userDuringPath)}, ${JSON.stringify(userDuringContent)}, "utf8");
+  process.exit(0);
+}
+process.exit(1);
+`,
+    "utf8"
+  );
+
+  // Run 1: verify executes and concurrent file is created mid-run
+  const r1 = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", refFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outDir, "--hyperframes", stubDropDuringRun,
+  ]);
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.equal(existsSync(userDuringPath), true);
+  const userDuringHash = sha256File(userDuringPath);
+
+  // Inspect .reanimate-artifacts.json after Run 1:
+  // - Must use explicit-registered-outputs (NOT dir-diff)
+  // - Must contain Reanimate's own render.mp4, frames, compare reports, tracked files
+  // - Must NOT contain user-before-run.txt or peer-agent-during-run.txt!
+  const artManifestPath = join(origVariantDir, ".reanimate-artifacts.json");
+  assert.equal(existsSync(artManifestPath), true);
+  const artManifest = JSON.parse(readFileSync(artManifestPath, "utf8"));
+  assert.equal(artManifest.schema, "reanimate.verify.artifacts.v2");
+  assert.equal(artManifest.ownershipMode, "explicit-registered-outputs");
+  assert.ok(artManifest.files.includes("render.mp4"), "Reanimate-owned render.mp4 must be explicitly registered");
+  assert.equal(
+    artManifest.files.some((f) => f.includes("user-before-run.txt") || f.includes("peer-agent-during-run.txt")),
+    false,
+    `user/agent files must NEVER be registered as Reanimate artifacts: ${JSON.stringify(artManifest.files)}`
+  );
+
+  // Run 2: reuse the EXACT same output dir (simulate preflight failure to prove Reanimate-owned render.mp4 IS cleaned!)
+  const stubFailCheck = join(root, "stub-fail-check.mjs");
+  writeFileSync(
+    stubFailCheck,
+    `const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("0.0.0-stub"); process.exit(0); }
+if (args[0] === "check") { console.error("simulated_fail_on_run2"); process.exit(1); }
+process.exit(1);
+`,
+    "utf8"
+  );
+  const r2 = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", refFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outDir, "--hyperframes", stubFailCheck,
+  ]);
+  assert.notEqual(r2.status, 0);
+
+  // Verify BOTH user files survived with identical SHA256, while Reanimate's old render.mp4 was cleanly removed!
+  assert.equal(existsSync(userBeforePath), true, "user file created before run must be preserved");
+  assert.equal(sha256File(userBeforePath), userBeforeHash, "user-before SHA256 must match");
+  assert.equal(existsSync(userDuringPath), true, "peer agent file created during run must be preserved");
+  assert.equal(sha256File(userDuringPath), userDuringHash, "peer-agent-during SHA256 must match");
+  assert.equal(existsSync(join(origVariantDir, "render.mp4")), false, "Reanimate-owned old render.mp4 must be cleaned");
+  const rep2 = JSON.parse(readFileSync(join(outDir, "verification-report.json"), "utf8"));
+  assert.equal(rep2.overallStatus, "failed_preflight");
+});
