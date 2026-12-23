@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -8,7 +9,10 @@ import { PNG } from "pngjs";
 import {
   buildTimeoutPixelComparison,
   buildTimeoutTrajectoryComparison,
+  canonicalizePathForCompare,
+  pathsOverlap,
   renderVerificationMarkdown,
+  validateVerifyPaths,
 } from "./hyperframes-export.ts";
 import { evaluateUiMotionAgainstReference } from "./ui-motion-eval.ts";
 
@@ -919,11 +923,15 @@ process.exit(1);
   const stubFast = makeStub("stub-fast", "fast");
 
   // 1) Real check subprocess timeout -> check=timeout, render=not_run (NOT render timeout!), overall=timeout_preflight (NOT failed_preflight!)
+  // Run a genuine PASS first (which creates Reanimate-owned render.mp4 + .reanimate-artifacts.json), plus place an unrelated user file,
+  // then run check timeout into the same dir to verify owned stale render.mp4 is cleaned while user-keep.txt is preserved!
   const outDirReuse = join(root, "ver-reuse");
-  // First seed a stale PASS report, stale render.mp4, AND an unrelated user file to prove stale cleanup preserves user files!
-  mkdirSync(join(outDirReuse, "original"), { recursive: true });
-  writeFileSync(join(outDirReuse, "verification-report.json"), JSON.stringify({ overallStatus: "completed", stale: true }), "utf8");
-  writeFileSync(join(outDirReuse, "original", "render.mp4"), "stale-bytes", "utf8");
+  const rSeedPass = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", refFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outDirReuse, "--hyperframes", stubFast,
+  ]);
+  assert.equal(rSeedPass.status, 0, rSeedPass.stderr);
+  assert.equal(existsSync(join(outDirReuse, "original", "render.mp4")), true);
   writeFileSync(join(outDirReuse, "user-keep.txt"), "keep-me", "utf8");
 
   const rCheckTo = runBun("hyperframes-export.ts", [
@@ -937,7 +945,8 @@ process.exit(1);
   assert.equal(repCheckTo.variants[0].stages.check.status, "timeout");
   assert.equal(repCheckTo.variants[0].stages.render.status, "not_run");
   assert.equal(repCheckTo.variants[0].renderStatus, "not_run");
-  assert.equal(existsSync(join(outDirReuse, "original", "render.mp4")), false, "stale render.mp4 must be cleaned");
+  assert.equal(existsSync(join(outDirReuse, "original", "render.mp4")), false, "Reanimate-owned stale render.mp4 must be cleaned");
+  assert.equal(repCheckTo.variants[0].artifacts.renderVideo, null);
   assert.equal(readFileSync(join(outDirReuse, "user-keep.txt"), "utf8"), "keep-me", "unrelated user file must remain intact");
   const mdCheckTo = readFileSync(join(outDirReuse, "verification-report.md"), "utf8");
   assert.match(mdCheckTo, /Overall Status: `timeout_preflight`/);
@@ -993,4 +1002,454 @@ process.exit(1);
   const mdEaseTo = readFileSync(join(outEaseTo, "verification-report.md"), "utf8");
   assert.match(mdEaseTo, /PREVIEW ONLY/);
   assert.match(mdEaseTo, /`timeout`/);
+});
+
+// ============================================================================
+// P4-B05: Strict UI independent reference time-grid & schema validation (11 cases)
+// ============================================================================
+
+test("P4-B05: UI independent reference enforces full expected time grid, rejects deleted/null/single/dup/truncated/wrong-axis/wrong-kind/shifted, allows cross-fps & VFR", () => {
+  // Baseline: 25fps, 1000ms, 25-frame vertical scanner sweep (y = 20 -> 220px linearly from 200ms to 800ms)
+  const frontAt = (tMs) => +(20 + 200 * Math.max(0, Math.min(1, (tMs - 200) / 600))).toFixed(2);
+  const manifest = {
+    schema: "reanimate.hyperframes.ui-motion.manifest.v1",
+    kind: "scanner-sweep",
+    axis: "y",
+    maskReveal: false,
+    inputResolution: { width: 200, height: 240 },
+    timebase: { fps: 25, totalDurationMs: 1000, expectedFrames: 25 },
+    segments: [
+      { index: 0, direction: "increasing", startMs: 200, endMs: 800, localStartMs: 200, localEndMs: 800, durationMs: 600, easingName: "linear", gsapEase: "none" },
+    ],
+  };
+  const renderedAnalysis = {
+    schema: "reanimate.ui-motion.v2",
+    kind: "scanner-sweep",
+    axis: "y",
+    maskReveal: false,
+    video: { width: 200, height: 240, nominalFps: 25, frameCount: 25, totalDurationMs: 1000 },
+    activeShot: { startFrame: 0, endFrame: 24, durationMs: 1000, lastFrameDurationMs: 40, frameCount: 25 },
+    segments: [
+      { index: 0, direction: "increasing", localStartMs: 200, localEndMs: 800, durationMs: 600, easingName: "linear", family: "linear", rmse: 0.002 },
+    ],
+    observations: Array.from({ length: 25 }, (_, i) => ({
+      frame: i,
+      tMs: i * 40,
+      sourceTimeMs: i * 40,
+      localTimeMs: i * 40,
+      frontPx: frontAt(i * 40),
+      status: "tracked",
+      confidence: 0.99,
+    })),
+  };
+  const makeRef = (overrides = {}) => ({
+    schema: "reanimate.ui-motion.reference.v1",
+    source: "ground-truth-fixture-25fps-1000ms",
+    kind: "scanner-sweep",
+    axis: "y",
+    axisSizePx: 240,
+    fps: 25,
+    durationMs: 1000,
+    expectedFrameCount: 25,
+    maskReveal: false,
+    expectedTurnCount: 0,
+    expectedSegments: [{ direction: "increasing", localStartMs: 200, localEndMs: 800, easingFamily: "linear" }],
+    samples: Array.from({ length: 25 }, (_, i) => ({ frame: i, localTimeMs: i * 40, frontPx: frontAt(i * 40) })),
+    ...overrides,
+  });
+
+  // 1) Complete 25 frames -> PASS
+  const c1 = evaluateUiMotionAgainstReference({ renderedAnalysis, manifest, independentReference: makeRef() });
+  assert.equal(c1.verificationStatus, "verified_pass");
+  assert.equal(c1.passReferenceMatch, true);
+  assert.equal(c1.passUiMotion, true);
+  assert.equal(c1.coverage.reference.expectedFrames, 25);
+  assert.equal(c1.coverage.reference.coverage, 1);
+  assert.equal(c1.coverage.overlapCoverage, 1);
+
+  // 2) Delete frames #10..#14 (only 20 samples remain) -> FAIL, real reference coverage = 80%, missingGapFrames = 5
+  const c2 = evaluateUiMotionAgainstReference({
+    renderedAnalysis,
+    manifest,
+    independentReference: makeRef({
+      samples: Array.from({ length: 25 }, (_, i) => ({ frame: i, localTimeMs: i * 40, frontPx: frontAt(i * 40) }))
+        .filter((s) => s.frame < 10 || s.frame > 14),
+    }),
+  });
+  assert.equal(c2.verificationStatus, "verified_fail");
+  assert.equal(c2.passReferenceMatch, false);
+  assert.equal(c2.passUiMotion, false);
+  assert.equal(c2.coverage.reference.expectedFrames, 25);
+  assert.equal(c2.coverage.reference.missingGapFrames, 5);
+  assert.equal(c2.coverage.reference.coverage, 0.8);
+  assert.equal(c2.coverage.overlapCoverage, 0.8);
+
+  // 3) Frames #10..#14 set to null -> FAIL, real reference coverage = 80%, explicitNullFrames = 5
+  const c3 = evaluateUiMotionAgainstReference({
+    renderedAnalysis,
+    manifest,
+    independentReference: makeRef({
+      samples: Array.from({ length: 25 }, (_, i) => ({
+        frame: i,
+        localTimeMs: i * 40,
+        frontPx: i >= 10 && i <= 14 ? null : frontAt(i * 40),
+      })),
+    }),
+  });
+  assert.equal(c3.verificationStatus, "verified_fail");
+  assert.equal(c3.passReferenceMatch, false);
+  assert.equal(c3.coverage.reference.explicitNullFrames, 5);
+  assert.equal(c3.coverage.reference.coverage, 0.8);
+
+  // 4) Keep ONLY frame 0 (single sample) -> UNVERIFIED (NEVER passReferenceMatch=true!)
+  const c4 = evaluateUiMotionAgainstReference({
+    renderedAnalysis,
+    manifest,
+    independentReference: makeRef({
+      durationMs: undefined,
+      expectedFrameCount: undefined,
+      samples: [{ frame: 0, localTimeMs: 0, frontPx: frontAt(0) }],
+    }),
+  });
+  assert.equal(c4.verificationStatus, "unverified");
+  assert.equal(c4.referenceMatchStatus, "unverified_insufficient_data");
+  assert.equal(c4.passReferenceMatch, false);
+  assert.equal(c4.passUiMotion, false);
+
+  // 5) Repeat frame 0 25 times -> INVALID / UNVERIFIED (duplicate timestamps rejected!)
+  const c5 = evaluateUiMotionAgainstReference({
+    renderedAnalysis,
+    manifest,
+    independentReference: makeRef({
+      samples: Array.from({ length: 25 }, () => ({ frame: 0, localTimeMs: 0, frontPx: frontAt(0) })),
+    }),
+  });
+  assert.equal(c5.verificationStatus, "invalid");
+  assert.equal(c5.referenceMatchStatus, "invalid_reference");
+  assert.equal(c5.coverage.reference.duplicateTimestampCount, 24);
+  assert.equal(c5.passReferenceMatch, false);
+  assert.equal(c5.passUiMotion, false);
+
+  // 6) Keep ONLY first 15 frames (#0..#14, 0..560ms) -> FAIL (truncatedTailFrames=10, coverage=60%)
+  const c6 = evaluateUiMotionAgainstReference({
+    renderedAnalysis,
+    manifest,
+    independentReference: makeRef({
+      durationMs: undefined,
+      expectedFrameCount: undefined,
+      samples: Array.from({ length: 15 }, (_, i) => ({ frame: i, localTimeMs: i * 40, frontPx: frontAt(i * 40) })),
+    }),
+  });
+  assert.equal(c6.verificationStatus, "verified_fail");
+  assert.equal(c6.passReferenceMatch, false);
+  assert.equal(c6.coverage.reference.truncatedTailFrames, 10);
+  assert.equal(c6.coverage.reference.coverage, 0.6);
+
+  // 7) Wrong reference axis ("x" vs manifest "y") -> INVALID
+  const c7 = evaluateUiMotionAgainstReference({
+    renderedAnalysis,
+    manifest,
+    independentReference: makeRef({ axis: "x" }),
+  });
+  assert.equal(c7.verificationStatus, "invalid");
+  assert.equal(c7.referenceMatchStatus, "invalid_reference");
+  assert.equal(c7.passReferenceMatch, false);
+  assert.ok(c7.failReasons.some((r) => /axis mismatch/i.test(r)));
+
+  // 8) Wrong reference kind ("progress-bar" vs manifest "scanner-sweep") -> INVALID
+  const c8 = evaluateUiMotionAgainstReference({
+    renderedAnalysis,
+    manifest,
+    independentReference: makeRef({ kind: "progress-bar" }),
+  });
+  assert.equal(c8.verificationStatus, "invalid");
+  assert.equal(c8.referenceMatchStatus, "invalid_reference");
+  assert.equal(c8.passReferenceMatch, false);
+  assert.ok(c8.failReasons.some((r) => /kind mismatch/i.test(r)));
+
+  // 9) Complete 25 frames with obvious positional offset (+20px > 2% of 240px = 4.8px) -> FAIL
+  const c9 = evaluateUiMotionAgainstReference({
+    renderedAnalysis,
+    manifest,
+    independentReference: makeRef({
+      samples: Array.from({ length: 25 }, (_, i) => ({ frame: i, localTimeMs: i * 40, frontPx: +(frontAt(i * 40) + 20).toFixed(2) })),
+    }),
+  });
+  assert.equal(c9.verificationStatus, "verified_fail");
+  assert.equal(c9.passReferenceMatch, false);
+  assert.equal(c9.frontError.passFront, false);
+  assert.ok(c9.frontError.meanAbsErrorPx >= 19.5);
+
+  // 10) Legitimate cross-framerate (reference at 30fps, 30 samples covering 0..966.67ms vs rendered 25fps 0..960ms) -> PASS
+  const c10 = evaluateUiMotionAgainstReference({
+    renderedAnalysis,
+    manifest,
+    independentReference: makeRef({
+      fps: 30,
+      durationMs: 1000,
+      expectedFrameCount: 30,
+      samples: Array.from({ length: 30 }, (_, i) => {
+        const t = +(i * (1000 / 30)).toFixed(3);
+        return { frame: i, localTimeMs: t, frontPx: frontAt(t) };
+      }),
+    }),
+  });
+  assert.equal(c10.verificationStatus, "verified_pass", JSON.stringify(c10.failReasons));
+  assert.equal(c10.passReferenceMatch, true);
+  assert.equal(c10.timebase.crossFramerate, true);
+  assert.equal(c10.coverage.overlapCoverage, 1);
+
+  // 11) Legitimate VFR (smoothly varying intervals 30..52ms covering 0..960ms) -> PASS
+  const vfrSteps = [30, 50, 34, 48, 36, 46, 32, 52, 38, 44, 30, 50, 36, 48, 34, 50, 32, 48, 36, 46, 34, 48, 36, 22];
+  const vfrSamples = [];
+  let vtMs = 0;
+  for (let i = 0; i <= vfrSteps.length; i++) {
+    vfrSamples.push({ frame: i, localTimeMs: vtMs, frontPx: frontAt(vtMs) });
+    if (i < vfrSteps.length) vtMs = Math.min(960, vtMs + vfrSteps[i]);
+  }
+  const c11 = evaluateUiMotionAgainstReference({
+    renderedAnalysis,
+    manifest,
+    independentReference: makeRef({
+      variableFrameRate: true,
+      durationMs: 1000,
+      expectedFrameCount: undefined,
+      windowEndMs: 960,
+      samples: vfrSamples,
+    }),
+  });
+  assert.equal(c11.verificationStatus, "verified_pass", JSON.stringify(c11.failReasons));
+  assert.equal(c11.passReferenceMatch, true);
+  assert.equal(c11.coverage.reference.missingGapFrames, 0);
+  assert.equal(c11.coverage.overlapCoverage, 1);
+
+  // Extra guard: predicted frames on rendered side MUST NOT inflate observed coverage
+  const renderedWithPredicted = JSON.parse(JSON.stringify(renderedAnalysis));
+  renderedWithPredicted.observations[11].status = "predicted";
+  renderedWithPredicted.observations[12].status = "predicted";
+  const cPred = evaluateUiMotionAgainstReference({
+    renderedAnalysis: renderedWithPredicted,
+    manifest,
+    independentReference: makeRef(),
+  });
+  assert.equal(cPred.passReferenceMatch, false);
+  assert.ok(cPred.coverage.renderedObservedCoverage <= 23 / 25 + 1e-4);
+  assert.equal(cPred.coverage.rendered.explicitNullFrames, 2);
+});
+
+// ============================================================================
+// P4-B06: Preflight path-overlap guard, manifest-scoped cleanup, user-file & symlink preservation
+// ============================================================================
+
+test("P4-B06: prevents deleting input/user files on path overlap, symlinks, pre-existing frames user files, and normal/fail/timeout reuse", (t) => {
+  assert.ok(PY, "OpenCV + numpy required for P4-B06");
+  const root = mkdtempSync(join(tmpdir(), "reanimate p4-b06 "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const sha256File = (p) => createHash("sha256").update(readFileSync(p)).digest("hex");
+  const snapshotDirHashes = (dir) => {
+    const entries = readdirSync(dir).sort();
+    return entries.map((name) => ({ name, sha256: sha256File(join(dir, name)) }));
+  };
+
+  // Build real 25-frame dot motion video + ref track + project
+  const refVid = join(root, "dot25.avi");
+  const cleanRefFrames = join(root, "clean-ref-frames");
+  mkdirSync(cleanRefFrames);
+  const pyGen = `
+import cv2, os, numpy as np
+out = cv2.VideoWriter(r"${refVid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (320, 180))
+for i in range(25):
+    img = np.full((180, 320, 3), (54, 37, 24), dtype=np.uint8)
+    u = max(0.0, min(1.0, (i - 5) / 15.0))
+    cx = int(round(40 + 200 * u))
+    cv2.circle(img, (cx, 90), 20, (89, 186, 255), -1)
+    out.write(img)
+    cv2.imwrite(os.path.join(r"${cleanRefFrames}", f"{i:04d}.png"), img)
+out.release()
+`;
+  const gen = spawnSync(PY.cmd, [...PY.prefix, "-c", pyGen], { encoding: "utf8" });
+  assert.equal(gen.status, 0, gen.stderr);
+
+  const trkRef = join(root, "clean-ref-trk");
+  const tr = runBun("track-video.ts", ["--in", refVid, "--roi", "20,70,40,40", "--out", trkRef, "--selector", "#dot", "--prop", "x"]);
+  assert.equal(tr.status, 0, tr.stderr);
+
+  const projDir = join(root, "proj");
+  const gp = runBun("hyperframes-export.ts", [
+    "generate", "--out", projDir, "--video-track", join(trkRef, "video-track.json"),
+    "--start-ms", "200", "--motion-duration-ms", "600", "--dx", "200", "--dy", "0", "--ease", "linear",
+  ]);
+  assert.equal(gp.status, 0, gp.stderr);
+
+  const makeStub = (name, mode) => {
+    const p = join(root, `${name}.mjs`);
+    writeFileSync(
+      p,
+      `import { copyFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("0.0.0-stub"); process.exit(0); }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+if (args[0] === "check") {
+  if (${JSON.stringify(mode)} === "fail-check") { console.error("simulated_preflight_error"); process.exit(1); }
+  if (${JSON.stringify(mode)} === "sleep-check") await sleep(2000);
+  console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+if (args[0] === "render") {
+  const idx = args.indexOf("--output");
+  copyFileSync(${JSON.stringify(refVid)}, args[idx + 1]);
+  process.exit(0);
+}
+process.exit(1);
+`,
+      "utf8"
+    );
+    return p;
+  };
+  const stubPass = makeStub("stub-pass", "pass");
+  const stubFailCheck = makeStub("stub-fail", "fail-check");
+  const stubSleepCheck = makeStub("stub-sleep", "sleep-check");
+
+  // Case 1: --ref-frames overlaps <out>/original/frames (25 PNGs, even with check timeout!) -> MUST abort & preserve all 25 PNGs + SHA256!
+  const outOverlapFrames = join(root, "out-overlap-frames");
+  const overlappingFramesDir = join(outOverlapFrames, "original", "frames");
+  mkdirSync(overlappingFramesDir, { recursive: true });
+  for (const f of readdirSync(cleanRefFrames)) {
+    writeFileSync(join(overlappingFramesDir, f), readFileSync(join(cleanRefFrames, f)));
+  }
+  const beforeFramesSnap = snapshotDirHashes(overlappingFramesDir);
+  assert.equal(beforeFramesSnap.length, 25);
+
+  const rOverlap1 = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", overlappingFramesDir, "--ref-track", join(trkRef, "track.json"),
+    "--out", outOverlapFrames, "--hyperframes", stubSleepCheck, "--check-timeout-ms", "200",
+  ]);
+  assert.notEqual(rOverlap1.status, 0, "overlapping --ref-frames must abort with non-zero exit");
+  assert.match(rOverlap1.stderr, /Path conflict \(P4-B06\)/);
+  assert.deepEqual(snapshotDirHashes(overlappingFramesDir), beforeFramesSnap, "all 25 PNGs & SHA256 must remain completely untouched");
+
+  // Case 2: --ref-track resides inside <out>/original/tracked/ -> MUST abort & preserve track.json SHA256!
+  const outOverlapTrack = join(root, "out-overlap-track");
+  const overlapTrackPath = join(outOverlapTrack, "original", "tracked", "track.json");
+  mkdirSync(join(outOverlapTrack, "original", "tracked"), { recursive: true });
+  writeFileSync(overlapTrackPath, readFileSync(join(trkRef, "track.json")));
+  const beforeTrackHash = sha256File(overlapTrackPath);
+
+  const rOverlap2 = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", cleanRefFrames, "--ref-track", overlapTrackPath,
+    "--out", outOverlapTrack, "--hyperframes", stubPass,
+  ]);
+  assert.notEqual(rOverlap2.status, 0, "overlapping --ref-track must abort");
+  assert.match(rOverlap2.stderr, /Path conflict \(P4-B06\)/);
+  assert.equal(sha256File(overlapTrackPath), beforeTrackHash, "track.json SHA256 must remain untouched");
+
+  // Case 3: Symlink / directory junction alias pointing to <out>/original/frames -> MUST detect realpath conflict & preserve all 25 PNGs + SHA256!
+  const aliasPath = join(root, "frames-symlink-alias");
+  let symlinkCreated = false;
+  try {
+    symlinkSync(overlappingFramesDir, aliasPath, process.platform === "win32" ? "junction" : "dir");
+    symlinkCreated = true;
+  } catch {
+    symlinkCreated = false;
+  }
+  if (symlinkCreated) {
+    assert.equal(pathsOverlap(aliasPath, overlappingFramesDir), true);
+    assert.equal(canonicalizePathForCompare(aliasPath), canonicalizePathForCompare(overlappingFramesDir));
+    const rSym = runBun("hyperframes-export.ts", [
+      "verify", "--project", projDir, "--ref-frames", aliasPath, "--ref-track", join(trkRef, "track.json"),
+      "--out", outOverlapFrames, "--hyperframes", stubPass,
+    ]);
+    assert.notEqual(rSym.status, 0, "symlink/junction alias conflict must abort");
+    assert.match(rSym.stderr, /Path conflict \(P4-B06\)/);
+    assert.deepEqual(snapshotDirHashes(overlappingFramesDir), beforeFramesSnap, "symlink target PNGs & SHA256 must remain untouched");
+  }
+
+  // Case 4: User files manually placed inside pre-existing <out>/original/frames -> MUST NOT be deleted; run isolates cleanly!
+  const outUserInFrames = join(root, "out-user-in-frames");
+  const userFramesDir = join(outUserInFrames, "original", "frames");
+  mkdirSync(userFramesDir, { recursive: true });
+  const userPngPath = join(userFramesDir, "user-keep-photo.png");
+  const userTxtPath = join(userFramesDir, "user-keep-note.txt");
+  writeFileSync(userPngPath, readFileSync(join(cleanRefFrames, "0000.png")));
+  writeFileSync(userTxtPath, "precious user file inside frames dir\n", "utf8");
+  const beforeUserSnap = snapshotDirHashes(userFramesDir);
+
+  const rUserFrames = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", cleanRefFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outUserInFrames, "--hyperframes", stubPass,
+  ]);
+  assert.equal(rUserFrames.status, 0, rUserFrames.stderr);
+  const repUserFrames = JSON.parse(readFileSync(join(outUserInFrames, "verification-report.json"), "utf8"));
+  assert.equal(repUserFrames.overallStatus, "completed");
+  assert.equal(repUserFrames.variants[0].artifacts.isolatedRun, true, "must isolate run when unowned user files occupy frames/");
+  assert.equal(repUserFrames.variants[0].trajectoryComparison.passTrajectory, true);
+  assert.deepEqual(snapshotDirHashes(userFramesDir), beforeUserSnap, "pre-existing user files inside frames/ must remain 100% untouched (count + SHA256)");
+
+  // Cases 5, 6, 7: Normal reuse (PASS -> PASS), Previous PASS -> Preflight FAIL, Previous PASS -> Timeout
+  const outReuse = join(root, "out-lifecycle");
+  const rRun1 = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", cleanRefFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outReuse, "--hyperframes", stubPass,
+  ]);
+  assert.equal(rRun1.status, 0, rRun1.stderr);
+  const topUserFile = join(outReuse, "user-manual-notes.txt");
+  writeFileSync(topUserFile, "user top-level notes\n", "utf8");
+  const topUserHash = sha256File(topUserFile);
+
+  // Case 5: Normal reuse (PASS -> PASS)
+  const rRun2 = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", cleanRefFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outReuse, "--hyperframes", stubPass,
+  ]);
+  assert.equal(rRun2.status, 0, rRun2.stderr);
+  const rep2 = JSON.parse(readFileSync(join(outReuse, "verification-report.json"), "utf8"));
+  assert.equal(rep2.overallStatus, "completed");
+  assert.equal(rep2.variants[0].artifacts.isolatedRun, false);
+  assert.equal(sha256File(topUserFile), topUserHash);
+
+  // Case 6: Previous PASS -> Preflight FAIL (must overwrite stale PASS and clean owned render.mp4 while keeping user file)
+  const rRun3 = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", cleanRefFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outReuse, "--hyperframes", stubFailCheck,
+  ]);
+  assert.notEqual(rRun3.status, 0);
+  const rep3 = JSON.parse(readFileSync(join(outReuse, "verification-report.json"), "utf8"));
+  assert.equal(rep3.overallStatus, "failed_preflight");
+  assert.equal(rep3.variants[0].checkStatus, "failed");
+  assert.equal(rep3.variants[0].artifacts.renderVideo, null);
+  assert.equal(existsSync(join(outReuse, "original", "render.mp4")), false, "owned stale render.mp4 cleaned on preflight fail");
+  assert.equal(sha256File(topUserFile), topUserHash);
+
+  // Re-seed PASS then test Case 7: Previous PASS -> Timeout
+  const rRun4Pass = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", cleanRefFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outReuse, "--hyperframes", stubPass,
+  ]);
+  assert.equal(rRun4Pass.status, 0, rRun4Pass.stderr);
+  assert.equal(existsSync(join(outReuse, "original", "render.mp4")), true);
+
+  const rRun5Timeout = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", cleanRefFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outReuse, "--hyperframes", stubSleepCheck, "--check-timeout-ms", "200",
+  ]);
+  assert.equal(rRun5Timeout.status, 0, rRun5Timeout.stderr);
+  const rep5 = JSON.parse(readFileSync(join(outReuse, "verification-report.json"), "utf8"));
+  assert.equal(rep5.overallStatus, "timeout_preflight");
+  assert.equal(rep5.variants[0].stages.check.status, "timeout");
+  assert.equal(rep5.variants[0].stages.render.status, "not_run");
+  assert.equal(rep5.variants[0].artifacts.renderVideo, null);
+  assert.equal(existsSync(join(outReuse, "original", "render.mp4")), false, "owned stale render.mp4 cleaned on check timeout");
+  assert.equal(sha256File(topUserFile), topUserHash);
+
+  // Unit check: Windows case-insensitivity and validateVerifyPaths error clarity
+  assert.throws(
+    () =>
+      validateVerifyPaths({
+        outDir: outReuse,
+        variantNames: ["original"],
+        inputs: [{ label: "--ref-frames", path: join(outReuse, "original", "frames") }],
+      }),
+    /Path conflict \(P4-B06\)/
+  );
 });

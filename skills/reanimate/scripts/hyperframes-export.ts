@@ -6,8 +6,8 @@
 // Usage:
 //   bun hyperframes-export.ts generate --out <project-dir> [--video-track <video-track.json>] [--track <track.json>] [options]
 //   bun hyperframes-export.ts verify --project <project-dir> --ref-frames <dir> --out <verify-dir> [options]
-import { existsSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, lstatSync, readdirSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { abs, ensureDir, num, parseArgs, readJson, SCRIPTS_DIR, usage, writeJson } from "./lib.ts";
 import {
@@ -93,22 +93,226 @@ export function createInitialStages(timeouts: StageTimeouts, compareMode: "full"
   };
 }
 
-function cleanManagedVariantArtifacts(variantDir: string) {
-  if (!existsSync(variantDir)) return;
-  const managed = [
-    "render.mp4",
-    "variables.json",
-    "frames",
-    "compare-offset0",
-    "compare-auto",
-    "tracked",
-    "ui-analysis",
-  ];
-  for (const name of managed) {
-    const p = join(variantDir, name);
-    if (existsSync(p)) {
-      rmSync(p, { recursive: true, force: true });
+const ARTIFACT_MANIFEST_NAME = ".reanimate-artifacts.json";
+const MANAGED_VARIANT_SUBPATHS = [
+  "render.mp4",
+  "variables.json",
+  "frames",
+  "compare-offset0",
+  "compare-auto",
+  "tracked",
+  "ui-analysis",
+];
+
+/**
+ * Canonicalize an existing or not-yet-existing path for safe cross-platform overlap comparison:
+ * resolves symlinks / junctions on the deepest existing ancestor, normalizes separators,
+ * strips trailing slashes (preserving drive/root), and lowercases on Windows.
+ */
+export function canonicalizePathForCompare(rawPath: string): string {
+  const absPath = resolve(rawPath);
+  const missingTail: string[] = [];
+  let cursor = absPath;
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    missingTail.unshift(basename(cursor));
+    cursor = parent;
+  }
+  let realBase = cursor;
+  if (existsSync(cursor)) {
+    try {
+      realBase = typeof realpathSync.native === "function" ? realpathSync.native(cursor) : realpathSync(cursor);
+    } catch {
+      realBase = cursor;
     }
+  }
+  let full = missingTail.length > 0 ? join(realBase, ...missingTail) : realBase;
+  // Normalize trailing separator except for root ("/" or "C:\")
+  while (full.length > 1 && (full.endsWith("/") || full.endsWith("\\"))) {
+    if (process.platform === "win32" && /^[a-zA-Z]:[\\/]$/.test(full)) break;
+    full = full.slice(0, -1);
+  }
+  return process.platform === "win32" ? full.toLowerCase() : full;
+}
+
+export function pathsOverlap(pathA: string, pathB: string): boolean {
+  const a = canonicalizePathForCompare(pathA);
+  const b = canonicalizePathForCompare(pathB);
+  if (a === b) return true;
+  const aPrefix = a.endsWith(sep) ? a : a + sep;
+  const bPrefix = b.endsWith(sep) ? b : b + sep;
+  return b.startsWith(aPrefix) || a.startsWith(bPrefix);
+}
+
+/**
+ * P4-B06 preflight path safety guard: MUST execute before ANY mkdir, cleanup, or write.
+ * Rejects any identical, parent/child, or symlink/junction real-path overlap between
+ * verification inputs and managed output/cleanup targets.
+ */
+export function validateVerifyPaths(opts: {
+  outDir: string;
+  variantNames: string[];
+  inputs: { label: string; path?: string }[];
+}): void {
+  const managedTargets: { label: string; path: string }[] = [
+    { label: "verification-report.json", path: join(opts.outDir, "verification-report.json") },
+    { label: "verification-report.md", path: join(opts.outDir, "verification-report.md") },
+    ...opts.variantNames.map((v) => ({ label: `variant output dir (${v})`, path: join(opts.outDir, v) })),
+  ];
+  const outCanon = canonicalizePathForCompare(opts.outDir);
+
+  for (const inp of opts.inputs) {
+    if (!inp.path) continue;
+    const inpCanon = canonicalizePathForCompare(inp.path);
+    // Reject if input path IS the output directory itself or a parent containing the output directory
+    if (inpCanon === outCanon || outCanon.startsWith(inpCanon.endsWith(sep) ? inpCanon : inpCanon + sep)) {
+      throw new Error(
+        `Path conflict (P4-B06): input ${inp.label} (${inp.path} -> ${inpCanon}) overlaps verification output directory (${opts.outDir} -> ${outCanon}); aborting before any cleanup or write.`
+      );
+    }
+    for (const target of managedTargets) {
+      if (pathsOverlap(inp.path, target.path)) {
+        const targetCanon = canonicalizePathForCompare(target.path);
+        throw new Error(
+          `Path conflict (P4-B06): input ${inp.label} (${inp.path} -> ${inpCanon}) overlaps managed output target ${target.label} (${target.path} -> ${targetCanon}); aborting before any cleanup or write.`
+        );
+      }
+    }
+  }
+}
+
+function collectFilesAndDirsRelative(rootDir: string): { files: string[]; dirs: string[] } {
+  const files: string[] = [];
+  const dirs: string[] = [];
+  if (!existsSync(rootDir)) return { files, dirs };
+  const walk = (cur: string) => {
+    for (const entry of readdirSync(cur)) {
+      if (cur === rootDir && entry === ARTIFACT_MANIFEST_NAME) continue;
+      const full = join(cur, entry);
+      const rel = relative(rootDir, full);
+      const st = lstatSync(full);
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        dirs.push(rel);
+        walk(full);
+      } else {
+        files.push(rel);
+      }
+    }
+  };
+  walk(rootDir);
+  return { files, dirs };
+}
+
+function isStrictlyInside(baseDir: string, candidate: string): boolean {
+  const rel = relative(baseDir, candidate);
+  return Boolean(rel) && !rel.startsWith("..") && !rel.startsWith(sep) && !/^[a-zA-Z]:/.test(rel);
+}
+
+/**
+ * P4-B06 safe variant workspace preparation:
+ * - Cleans ONLY files explicitly recorded in `.reanimate-artifacts.json` from a prior Reanimate run.
+ * - NEVER recursively deletes unowned/user directories or files.
+ * - If any managed subpath still exists with unowned user files (e.g. user files inside `frames/`),
+ *   automatically isolates this run into `<variantDir>/.reanimate-runs/<runId>` so user files remain untouched.
+ */
+function prepareVariantWorkspace(variantDir: string): {
+  variantDir: string;
+  workDir: string;
+  isolatedRun: boolean;
+  runId: string;
+  preExistingFiles: Set<string>;
+} {
+  ensureDir(variantDir);
+  const manifestPath = join(variantDir, ARTIFACT_MANIFEST_NAME);
+  if (existsSync(manifestPath)) {
+    try {
+      const prev = readJson(manifestPath);
+      if (prev && prev.schema === "reanimate.verify.artifacts.v1" && Array.isArray(prev.files)) {
+        for (const relFile of prev.files) {
+          if (typeof relFile !== "string" || !relFile) continue;
+          const target = resolve(variantDir, relFile);
+          if (!isStrictlyInside(variantDir, target) || !existsSync(target)) continue;
+          const st = lstatSync(target);
+          if (!st.isDirectory()) {
+            rmSync(target, { force: true });
+          }
+        }
+        const prevDirs: string[] = Array.isArray(prev.dirs) ? [...prev.dirs] : [];
+        prevDirs.sort((a, b) => b.length - a.length);
+        for (const relDir of prevDirs) {
+          if (typeof relDir !== "string" || !relDir) continue;
+          const target = resolve(variantDir, relDir);
+          if (!isStrictlyInside(variantDir, target) || !existsSync(target)) continue;
+          try {
+            const st = lstatSync(target);
+            if (st.isDirectory() && !st.isSymbolicLink() && readdirSync(target).length === 0) {
+              rmdirSync(target);
+            }
+          } catch {}
+        }
+        // Also prune .reanimate-runs container if now completely empty
+        const runsRoot = join(variantDir, ".reanimate-runs");
+        if (existsSync(runsRoot)) {
+          try {
+            if (readdirSync(runsRoot).length === 0) rmdirSync(runsRoot);
+          } catch {}
+        }
+      }
+    } catch {
+      // Malformed manifest: refuse to guess or blindly delete anything
+    }
+    try {
+      rmSync(manifestPath, { force: true });
+    } catch {}
+  }
+
+  const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const hasUnownedManagedCollision = MANAGED_VARIANT_SUBPATHS.some((name) => existsSync(join(variantDir, name)));
+  const workDir = hasUnownedManagedCollision ? join(variantDir, ".reanimate-runs", runId) : variantDir;
+  ensureDir(workDir);
+  const preExistingFiles = new Set(collectFilesAndDirsRelative(variantDir).files);
+  return {
+    variantDir,
+    workDir,
+    isolatedRun: hasUnownedManagedCollision,
+    runId,
+    preExistingFiles,
+  };
+}
+
+function finalizeVariantWorkspace(ws: {
+  variantDir: string;
+  workDir: string;
+  isolatedRun: boolean;
+  runId: string;
+  preExistingFiles: Set<string>;
+}) {
+  const after = collectFilesAndDirsRelative(ws.variantDir);
+  const createdFiles = after.files.filter((f) => !ws.preExistingFiles.has(f));
+  const createdDirSet = new Set<string>();
+  for (const f of createdFiles) {
+    let cur = dirname(f);
+    while (cur && cur !== "." && cur !== sep) {
+      createdDirSet.add(cur);
+      const next = dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+  }
+  if (ws.isolatedRun) {
+    const relWork = relative(ws.variantDir, ws.workDir);
+    if (relWork && relWork !== ".") createdDirSet.add(relWork);
+  }
+  if (createdFiles.length > 0 || createdDirSet.size > 0) {
+    writeJson(join(ws.variantDir, ARTIFACT_MANIFEST_NAME), {
+      schema: "reanimate.verify.artifacts.v1",
+      runId: ws.runId,
+      isolatedRun: ws.isolatedRun,
+      workDirRel: relative(ws.variantDir, ws.workDir) || ".",
+      files: createdFiles,
+      dirs: [...createdDirSet],
+    });
   }
 }
 
@@ -421,9 +625,13 @@ export function renderVerificationMarkdown(summaryReport: any): string {
         const easeCol = seg ? `[${(seg.renderedEasingFamilies || []).join(",")}] / mask=${seg.maskRevealRendered}` : "N/A";
         const verdict = ui.verificationMode === "self-consistency-only"
           ? `SELF-ONLY (${ui.passSelfConsistency ? "self-ok" : "self-fail"}, ref unverified)`
-          : ui.passUiMotion
-            ? "PASS"
-            : `FAIL (${(ui.failReasons || []).join("; ")})`;
+          : ui.referenceMatchStatus === "invalid_reference"
+            ? `INVALID (${(ui.failReasons || []).join("; ")})`
+            : ui.referenceMatchStatus === "unverified_insufficient_data"
+              ? `UNVERIFIED (${(ui.failReasons || []).join("; ")})`
+              : ui.passUiMotion
+                ? "PASS"
+                : `FAIL (${(ui.failReasons || []).join("; ")})`;
         return `| ${v.variant} | ${checkCol} | ${pixCol} | ${ui.verificationMode} | ${frontCol} | ${timCol} | ${dirCol} | ${covCol} | ${easeCol} | ${verdict} |`;
       }),
       ``
@@ -1609,8 +1817,20 @@ function evaluateVariant(opts: {
   diffMode: "none" | "worst" | "all";
   variables?: Record<string, any>;
 }) {
-  ensureDir(opts.outDir);
-  cleanManagedVariantArtifacts(opts.outDir);
+  const ws = prepareVariantWorkspace(opts.outDir);
+  const workDir = ws.workDir;
+  const attachArtifacts = (res: any, videoPath?: string) => {
+    finalizeVariantWorkspace(ws);
+    return {
+      ...res,
+      artifacts: {
+        variantDir: ws.variantDir,
+        workDir: ws.workDir,
+        isolatedRun: ws.isolatedRun,
+        renderVideo: videoPath && existsSync(videoPath) ? videoPath : null,
+      },
+    };
+  };
 
   const fps = opts.manifest.timebase.fps;
   const roi = opts.manifest.motion.initial;
@@ -1639,27 +1859,31 @@ function evaluateVariant(opts: {
     stageTimingsMs.check = checkRun.elapsedMs;
     if (!checkRun.ok) {
       if (checkRun.timedOut) {
-        return buildPreflightTimeoutVariant({
+        return attachArtifacts(
+          buildPreflightTimeoutVariant({
+            name: opts.name,
+            theme,
+            hyperframesVersion: opts.hf.version,
+            checkError: checkRun.errorMessage || "preflight check timed out",
+            timeouts: opts.timeouts,
+            compareMode: opts.compareMode,
+            elapsedMs: checkRun.elapsedMs,
+            manifestKind: "motion",
+          })
+        );
+      }
+      const detail = `${checkRun.stderr}\n${checkRun.stdout}`.trim() || checkRun.errorMessage || "preflight check failed";
+      return attachArtifacts(
+        buildPreflightFailedVariant({
           name: opts.name,
           theme,
           hyperframesVersion: opts.hf.version,
-          checkError: checkRun.errorMessage || "preflight check timed out",
+          checkError: detail,
           timeouts: opts.timeouts,
           compareMode: opts.compareMode,
           elapsedMs: checkRun.elapsedMs,
-          manifestKind: "motion",
-        });
-      }
-      const detail = `${checkRun.stderr}\n${checkRun.stdout}`.trim() || checkRun.errorMessage || "preflight check failed";
-      return buildPreflightFailedVariant({
-        name: opts.name,
-        theme,
-        hyperframesVersion: opts.hf.version,
-        checkError: detail,
-        timeouts: opts.timeouts,
-        compareMode: opts.compareMode,
-        elapsedMs: checkRun.elapsedMs,
-      });
+        })
+      );
     }
     checkStatus = "passed";
     stages.check = { status: "passed", elapsedMs: checkRun.elapsedMs, timeoutMs: opts.timeouts.checkMs };
@@ -1667,7 +1891,7 @@ function evaluateVariant(opts: {
   const checkPassed = checkStatusToPassed(checkStatus);
 
   // 2. Local offline render to MP4
-  const videoPath = join(opts.outDir, "render.mp4");
+  const videoPath = join(workDir, "render.mp4");
   const renderArgs = [
     ...opts.hf.prefix,
     "render",
@@ -1679,7 +1903,7 @@ function evaluateVariant(opts: {
     "--output", videoPath,
   ];
   if (opts.variables) {
-    const varsFile = join(opts.outDir, "variables.json");
+    const varsFile = join(workDir, "variables.json");
     writeJson(varsFile, opts.variables);
     renderArgs.push("--variables-file", varsFile);
   }
@@ -1699,7 +1923,7 @@ function evaluateVariant(opts: {
       error: renderRun.errorMessage,
     };
     if (renderRun.timedOut) {
-      return {
+      return attachArtifacts({
         variant: opts.name,
         theme,
         hyperframesVersion: opts.hf.version,
@@ -1729,11 +1953,15 @@ function evaluateVariant(opts: {
           referenceMatchStatus: "not_run" as const,
           blockedBy: "render_timeout",
         },
-      };
+      });
     }
+    finalizeVariantWorkspace(ws);
     throw new Error(renderRun.errorMessage || `hyperframes render failed for ${opts.name}`);
   }
-  if (!existsSync(videoPath)) throw new Error(`render.mp4 missing for ${opts.name}`);
+  if (!existsSync(videoPath)) {
+    finalizeVariantWorkspace(ws);
+    throw new Error(`render.mp4 missing for ${opts.name}`);
+  }
   stages.render = { status: "passed", elapsedMs: renderRun.elapsedMs, timeoutMs: opts.timeouts.renderMs };
 
   // 3 & 4. Pixel comparison (independent of trajectory evaluation)
@@ -1742,7 +1970,7 @@ function evaluateVariant(opts: {
     videoPath,
     refFrames: opts.refFrames,
     fps,
-    outDir: opts.outDir,
+    outDir: workDir,
     bun: opts.bun,
     timeouts: opts.timeouts,
     compareMode: opts.compareMode,
@@ -1752,7 +1980,7 @@ function evaluateVariant(opts: {
   });
 
   // 5. Track rendered video trajectory with optional OpenCV tracker (P1) — INDEPENDENT of pixel diff!
-  const trackDir = join(opts.outDir, "tracked");
+  const trackDir = join(workDir, "tracked");
   const trackRun = runCommandDetailed(
     opts.bun,
     [
@@ -1763,7 +1991,7 @@ function evaluateVariant(opts: {
       "--selector", opts.selector,
       "--prop", "x",
     ],
-    opts.outDir,
+    workDir,
     `track-video.ts (${opts.name})`,
     opts.timeouts.trackMs
   );
@@ -1792,19 +2020,22 @@ function evaluateVariant(opts: {
           referenceMatchStatus: "failed" as const,
           failReasons: [trackRun.errorMessage || "track-video.ts failed"],
         };
-    return {
-      variant: opts.name,
-      theme,
-      hyperframesVersion: opts.hf.version,
-      checkStatus,
-      checkPassed,
-      renderStatus: "rendered" as const,
-      framesRendered: 0,
-      stageTimingsMs,
-      stages,
-      pixelComparison,
-      trajectoryComparison: trkFail,
-    };
+    return attachArtifacts(
+      {
+        variant: opts.name,
+        theme,
+        hyperframesVersion: opts.hf.version,
+        checkStatus,
+        checkPassed,
+        renderStatus: "rendered" as const,
+        framesRendered: 0,
+        stageTimingsMs,
+        stages,
+        pixelComparison,
+        trajectoryComparison: trkFail,
+      },
+      videoPath
+    );
   }
   stages.track = { status: "passed", elapsedMs: trackRun.elapsedMs, timeoutMs: opts.timeouts.trackMs };
 
@@ -1817,7 +2048,7 @@ function evaluateVariant(opts: {
   const easeRun = runCommandDetailed(
     opts.bun,
     easeArgs,
-    opts.outDir,
+    workDir,
     `easing.ts (${opts.name})`,
     opts.timeouts.easingMs
   );
@@ -1845,25 +2076,28 @@ function evaluateVariant(opts: {
           referenceMatchStatus: "failed" as const,
           failReasons: [easeRun.errorMessage || "easing.ts failed"],
         };
-    return {
-      variant: opts.name,
-      theme,
-      hyperframesVersion: opts.hf.version,
-      checkStatus,
-      checkPassed,
-      renderStatus: "rendered" as const,
-      framesRendered: vt.video.frameCount,
-      stageTimingsMs,
-      stages,
-      pixelComparison,
-      trajectoryComparison: {
-        ...easeFail,
-        trackedFrames: vt.summary.trackedFrames,
-        unknownFrames: vt.summary.unknownFrames,
-        meanConfidence: vt.summary.meanTrackedConfidence,
-        displacementPx: vt.summary.displacement,
+    return attachArtifacts(
+      {
+        variant: opts.name,
+        theme,
+        hyperframesVersion: opts.hf.version,
+        checkStatus,
+        checkPassed,
+        renderStatus: "rendered" as const,
+        framesRendered: vt.video.frameCount,
+        stageTimingsMs,
+        stages,
+        pixelComparison,
+        trajectoryComparison: {
+          ...easeFail,
+          trackedFrames: vt.summary.trackedFrames,
+          unknownFrames: vt.summary.unknownFrames,
+          meanConfidence: vt.summary.meanTrackedConfidence,
+          displacementPx: vt.summary.displacement,
+        },
       },
-    };
+      videoPath
+    );
   }
   stages.easing = { status: "passed", elapsedMs: easeRun.elapsedMs, timeoutMs: opts.timeouts.easingMs };
   const easingEval = JSON.parse(easeRun.stdout);
@@ -1920,44 +2154,47 @@ function evaluateVariant(opts: {
     failReasons = ["no --ref-track provided: verified manifest self-consistency only (reference match unverified)"];
   }
 
-  return {
-    variant: opts.name,
-    theme,
-    hyperframesVersion: opts.hf.version,
-    checkStatus,
-    checkPassed,
-    renderStatus: "rendered" as const,
-    framesRendered: vt.video.frameCount,
-    stageTimingsMs,
-    stages,
-    pixelComparison,
-    trajectoryComparison: {
-      verificationMode,
-      referenceMatchStatus,
-      trackedFrames: vt.summary.trackedFrames,
-      unknownFrames: vt.summary.unknownFrames,
-      meanConfidence: vt.summary.meanTrackedConfidence,
-      displacementPx: vt.summary.displacement,
-      displacementErrorPx: { dx: dxErrPx, dy: dyErrPx },
-      motionWindowMs: vt.summary.motionWindow,
-      timingErrorMs: { start: startErrMs, end: endErrMs },
-      bestFitEasing: easingEval.bestFits?.[0] ?? null,
-      jointFit: {
-        easingName: cloneFit.easingName,
-        gsapEase: cloneFit.gsapEase,
-        family: cloneFit.family,
-        startMs: cloneFit.startMs,
-        durationMs: cloneFit.durationMs,
-        rmse: cloneFit.rmse,
+  return attachArtifacts(
+    {
+      variant: opts.name,
+      theme,
+      hyperframesVersion: opts.hf.version,
+      checkStatus,
+      checkPassed,
+      renderStatus: "rendered" as const,
+      framesRendered: vt.video.frameCount,
+      stageTimingsMs,
+      stages,
+      pixelComparison,
+      trajectoryComparison: {
+        verificationMode,
+        referenceMatchStatus,
+        trackedFrames: vt.summary.trackedFrames,
+        unknownFrames: vt.summary.unknownFrames,
+        meanConfidence: vt.summary.meanTrackedConfidence,
+        displacementPx: vt.summary.displacement,
+        displacementErrorPx: { dx: dxErrPx, dy: dyErrPx },
+        motionWindowMs: vt.summary.motionWindow,
+        timingErrorMs: { start: startErrMs, end: endErrMs },
+        bestFitEasing: easingEval.bestFits?.[0] ?? null,
+        jointFit: {
+          easingName: cloneFit.easingName,
+          gsapEase: cloneFit.gsapEase,
+          family: cloneFit.family,
+          startMs: cloneFit.startMs,
+          durationMs: cloneFit.durationMs,
+          rmse: cloneFit.rmse,
+        },
+        compareToRefTrack: easingEval.compare ?? null,
+        referenceComparison,
+        passSelfConsistency,
+        passReferenceMatch,
+        passTrajectory,
+        failReasons,
       },
-      compareToRefTrack: easingEval.compare ?? null,
-      referenceComparison,
-      passSelfConsistency,
-      passReferenceMatch,
-      passTrajectory,
-      failReasons,
     },
-  };
+    videoPath
+  );
 }
 
 function evaluateUiMotionVariant(opts: {
@@ -1977,8 +2214,20 @@ function evaluateUiMotionVariant(opts: {
   diffMode: "none" | "worst" | "all";
   variables?: Record<string, any>;
 }) {
-  ensureDir(opts.outDir);
-  cleanManagedVariantArtifacts(opts.outDir);
+  const ws = prepareVariantWorkspace(opts.outDir);
+  const workDir = ws.workDir;
+  const attachArtifacts = (res: any, videoPath?: string) => {
+    finalizeVariantWorkspace(ws);
+    return {
+      ...res,
+      artifacts: {
+        variantDir: ws.variantDir,
+        workDir: ws.workDir,
+        isolatedRun: ws.isolatedRun,
+        renderVideo: videoPath && existsSync(videoPath) ? videoPath : null,
+      },
+    };
+  };
 
   const fps = opts.manifest.timebase.fps;
   const roi = opts.manifest.roi;
@@ -2001,16 +2250,18 @@ function evaluateUiMotionVariant(opts: {
     stageTimingsMs.check = checkRun.elapsedMs;
     if (!checkRun.ok) {
       if (checkRun.timedOut) {
-        return buildPreflightTimeoutVariant({
-          name: opts.name,
-          theme,
-          hyperframesVersion: opts.hf.version,
-          checkError: checkRun.errorMessage || "preflight check timed out",
-          timeouts: opts.timeouts,
-          compareMode: opts.compareMode,
-          elapsedMs: checkRun.elapsedMs,
-          manifestKind: "ui-motion",
-        });
+        return attachArtifacts(
+          buildPreflightTimeoutVariant({
+            name: opts.name,
+            theme,
+            hyperframesVersion: opts.hf.version,
+            checkError: checkRun.errorMessage || "preflight check timed out",
+            timeouts: opts.timeouts,
+            compareMode: opts.compareMode,
+            elapsedMs: checkRun.elapsedMs,
+            manifestKind: "ui-motion",
+          })
+        );
       }
       const detail = `${checkRun.stderr}\n${checkRun.stdout}`.trim() || checkRun.errorMessage || "preflight check failed";
       const failVar = buildPreflightFailedVariant({
@@ -2022,7 +2273,7 @@ function evaluateUiMotionVariant(opts: {
         compareMode: opts.compareMode,
         elapsedMs: checkRun.elapsedMs,
       });
-      return {
+      return attachArtifacts({
         ...failVar,
         uiMotionComparison: {
           verificationMode: "unverified_preflight_failed" as const,
@@ -2032,7 +2283,7 @@ function evaluateUiMotionVariant(opts: {
           passUiMotion: null,
           failReasons: ["preflight check failed; render and UI motion analysis were not executed"],
         },
-      };
+      });
     }
     checkStatus = "passed";
     stages.check = { status: "passed", elapsedMs: checkRun.elapsedMs, timeoutMs: opts.timeouts.checkMs };
@@ -2040,7 +2291,7 @@ function evaluateUiMotionVariant(opts: {
   const checkPassed = checkStatusToPassed(checkStatus);
 
   // 2. Render locally to render.mp4
-  const videoPath = join(opts.outDir, "render.mp4");
+  const videoPath = join(workDir, "render.mp4");
   const renderArgs = [
     ...opts.hf.prefix,
     "render",
@@ -2052,7 +2303,7 @@ function evaluateUiMotionVariant(opts: {
     "--output", videoPath,
   ];
   if (opts.variables) {
-    const varsFile = join(opts.outDir, "variables.json");
+    const varsFile = join(workDir, "variables.json");
     writeJson(varsFile, opts.variables);
     renderArgs.push("--variables-file", varsFile);
   }
@@ -2072,7 +2323,7 @@ function evaluateUiMotionVariant(opts: {
       error: renderRun.errorMessage,
     };
     if (renderRun.timedOut) {
-      return {
+      return attachArtifacts({
         variant: opts.name,
         theme,
         hyperframesVersion: opts.hf.version,
@@ -2101,11 +2352,15 @@ function evaluateUiMotionVariant(opts: {
           passUiMotion: null,
           failReasons: [`UNVERIFIED_TIMEOUT: ${renderRun.errorMessage || "render timed out"}`],
         },
-      };
+      });
     }
+    finalizeVariantWorkspace(ws);
     throw new Error(renderRun.errorMessage || `hyperframes render failed for ${opts.name}`);
   }
-  if (!existsSync(videoPath)) throw new Error(`render.mp4 missing for ${opts.name}`);
+  if (!existsSync(videoPath)) {
+    finalizeVariantWorkspace(ws);
+    throw new Error(`render.mp4 missing for ${opts.name}`);
+  }
   stages.render = { status: "passed", elapsedMs: renderRun.elapsedMs, timeoutMs: opts.timeouts.renderMs };
 
   // 3 & 4. Optional pixel comparison (if --ref-frames was provided); timeout never blocks UI analysis!
@@ -2114,7 +2369,7 @@ function evaluateUiMotionVariant(opts: {
     videoPath,
     refFrames: opts.refFrames,
     fps,
-    outDir: opts.outDir,
+    outDir: workDir,
     bun: opts.bun,
     timeouts: opts.timeouts,
     compareMode: opts.compareMode,
@@ -2124,7 +2379,7 @@ function evaluateUiMotionVariant(opts: {
   });
 
   // 5. Re-analyze the rendered video via analyze-ui-motion.ts
-  const uiAnalysisDir = join(opts.outDir, "ui-analysis");
+  const uiAnalysisDir = join(workDir, "ui-analysis");
   const analyzeArgs = [
     join(SCRIPTS_DIR, "analyze-ui-motion.ts"),
     "--in", videoPath,
@@ -2142,7 +2397,7 @@ function evaluateUiMotionVariant(opts: {
   const analyzeRun = runCommandDetailed(
     opts.bun,
     analyzeArgs,
-    opts.outDir,
+    workDir,
     `analyze-ui-motion.ts (${opts.name})`,
     opts.timeouts.trackMs
   );
@@ -2155,29 +2410,31 @@ function evaluateUiMotionVariant(opts: {
       error: analyzeRun.errorMessage,
     };
     stages.easing = { status: "not_run", elapsedMs: null, timeoutMs: opts.timeouts.easingMs };
-    return {
-      variant: opts.name,
-      theme,
-      hyperframesVersion: opts.hf.version,
-      checkStatus,
-      checkPassed,
-      renderStatus: "rendered" as const,
-      framesRendered: 0,
-      stageTimingsMs,
-      stages,
-      pixelComparison,
-      uiMotionComparison: {
-        verificationMode: analyzeRun.timedOut ? ("UNVERIFIED_TIMEOUT" as const) : ("failed" as const),
-        referenceMatchStatus: analyzeRun.timedOut ? ("UNVERIFIED_TIMEOUT" as const) : ("failed" as const),
-        passSelfConsistency: null,
-        passReferenceMatch: null,
-        passUiMotion: null,
-        failReasons: [analyzeRun.errorMessage || "analyze-ui-motion.ts failed"],
+    return attachArtifacts(
+      {
+        variant: opts.name,
+        theme,
+        hyperframesVersion: opts.hf.version,
+        checkStatus,
+        checkPassed,
+        renderStatus: "rendered" as const,
+        framesRendered: 0,
+        stageTimingsMs,
+        stages,
+        pixelComparison,
+        uiMotionComparison: {
+          verificationMode: analyzeRun.timedOut ? ("UNVERIFIED_TIMEOUT" as const) : ("failed" as const),
+          referenceMatchStatus: analyzeRun.timedOut ? ("UNVERIFIED_TIMEOUT" as const) : ("failed" as const),
+          passSelfConsistency: null,
+          passReferenceMatch: null,
+          passUiMotion: null,
+          failReasons: [analyzeRun.errorMessage || "analyze-ui-motion.ts failed"],
+        },
       },
-    };
+      videoPath
+    );
   }
   stages.track = { status: "passed", elapsedMs: analyzeRun.elapsedMs, timeoutMs: opts.timeouts.trackMs };
-  // Curve fitting for UI motion is performed jointly inside analyze-ui-motion.ts (and optionally cross-checked by easing.ts)
   stages.easing = { status: "passed", elapsedMs: 0, timeoutMs: opts.timeouts.easingMs };
 
   const renderedAnalysis = readJson(join(uiAnalysisDir, "ui-motion.json"));
@@ -2188,19 +2445,22 @@ function evaluateUiMotionVariant(opts: {
     thresholds: opts.uiThresholds,
   });
 
-  return {
-    variant: opts.name,
-    theme,
-    hyperframesVersion: opts.hf.version,
-    checkStatus,
-    checkPassed,
-    renderStatus: "rendered" as const,
-    framesRendered: renderedAnalysis.video?.frameCount ?? 0,
-    stageTimingsMs,
-    stages,
-    pixelComparison,
-    uiMotionComparison,
-  };
+  return attachArtifacts(
+    {
+      variant: opts.name,
+      theme,
+      hyperframesVersion: opts.hf.version,
+      checkStatus,
+      checkPassed,
+      renderStatus: "rendered" as const,
+      framesRendered: renderedAnalysis.video?.frameCount ?? 0,
+      stageTimingsMs,
+      stages,
+      pixelComparison,
+      uiMotionComparison,
+    },
+    videoPath
+  );
 }
 
 if (import.meta.main) {
@@ -2329,23 +2589,37 @@ if (import.meta.main) {
   } else if (cmd === "verify") {
     if (!a.project || !a.out) usage(HELP);
     const projectDir = abs(String(a.project));
-    const outDir = ensureDir(abs(String(a.out)));
-    cleanManagedReportFiles(outDir);
+    const outDirRaw = abs(String(a.out));
+    const refFrames = a["ref-frames"] ? abs(String(a["ref-frames"])) : undefined;
+    const refTrack = a["ref-track"] ? abs(String(a["ref-track"])) : undefined;
+    const refUiGroundTruthPath = a["ref-ui-ground-truth"] ? abs(String(a["ref-ui-ground-truth"])) : undefined;
+    const hyperframesExplicit = a.hyperframes ? String(a.hyperframes) : undefined;
+    const plannedVariants = a["recolor-color"] || a["recolor-bg"] ? ["original", "recolored"] : ["original"];
+
+    // P4-B06: Validate ALL input/output path conflicts BEFORE any mkdir, cleanup, or write!
+    validateVerifyPaths({
+      outDir: outDirRaw,
+      variantNames: plannedVariants,
+      inputs: [
+        { label: "--project", path: projectDir },
+        { label: "--ref-frames", path: refFrames },
+        { label: "--ref-track", path: refTrack },
+        { label: "--ref-ui-ground-truth", path: refUiGroundTruthPath },
+        { label: "--hyperframes", path: hyperframesExplicit && existsSync(hyperframesExplicit) ? abs(hyperframesExplicit) : undefined },
+      ],
+    });
 
     const manifestPath = join(projectDir, "motion-manifest.json");
     if (!existsSync(manifestPath)) throw new Error(`motion-manifest.json missing in ${projectDir}`);
     const manifest = readJson(manifestPath);
     const manifestSchema = String(manifest.schema || "reanimate.hyperframes.manifest.v1");
     const isUiMotionManifest = manifestSchema === "reanimate.hyperframes.ui-motion.manifest.v1";
+    if (!isUiMotionManifest && !refFrames) usage(HELP);
 
-    if (!isUiMotionManifest && !a["ref-frames"]) usage(HELP);
-    const refFrames = a["ref-frames"] ? abs(String(a["ref-frames"])) : undefined;
-    const refTrack = a["ref-track"] ? abs(String(a["ref-track"])) : undefined;
-    const refUiGroundTruthPath = a["ref-ui-ground-truth"] ? abs(String(a["ref-ui-ground-truth"])) : undefined;
     const independentUiRef: IndependentUiReference | null = refUiGroundTruthPath ? readJson(refUiGroundTruthPath) : null;
-    if (independentUiRef && independentUiRef.schema !== "reanimate.ui-motion.reference.v1") {
-      throw new Error(`--ref-ui-ground-truth must have schema "reanimate.ui-motion.reference.v1" (got "${(independentUiRef as any).schema}")`);
-    }
+
+    const outDir = ensureDir(outDirRaw);
+    cleanManagedReportFiles(outDir);
 
     const selector = String(a.selector || "#dot");
     const hf = resolveHyperframesCommand(a.hyperframes ? String(a.hyperframes) : undefined);
