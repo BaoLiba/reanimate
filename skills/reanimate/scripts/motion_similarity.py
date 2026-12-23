@@ -255,6 +255,8 @@ class SimilarityTargetModel:
         # Extract canonical template via remap at identity pose (init_cx, init_cy, scale=1, angle=0)
         self.template_bgr = self._sample_frame(frame_bgr, self.init_cx, self.init_cy, 1.0, 0.0)[0]
         self.template_blur = cv2.GaussianBlur(self.template_bgr, (0, 0), 1.5)
+        self.template_yuv = cv2.cvtColor(np.clip(self.template_bgr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2YUV).astype(np.float32)
+        self.template_yuv_blur = cv2.GaussianBlur(self.template_yuv, (0, 0), 1.5)
 
         # Foreground mask within ROI (for non-rectangular targets like circles, downweight bg corners!)
         if self.has_bg_contrast:
@@ -284,16 +286,29 @@ class SimilarityTargetModel:
         self.has_strong_inner_texture = float(np.mean(np.hypot(igx, igy))) >= 6.0 and not self.is_flat_interior
 
         if self.has_strong_inner_texture:
-            gn_border = np.ones((self.gh, self.gw), dtype=np.float32)
-            # Zero only the outermost 1-px border (avoids yuv420p 2x2 chroma bleed while
-            # preserving row/col 1 edge leverage for small 1-3% oscillations!)
-            gn_border[0, :] = 0.0
-            gn_border[-1, :] = 0.0
-            gn_border[:, 0] = 0.0
-            gn_border[:, -1] = 0.0
-            self.gn_weight_mask = self.weight_mask * gn_border
+            # In yuv420p videos, Y (luma) is full-resolution 1:1 while U/V (chroma) are 2x2 subsampled
+            # and bleed across object edges. Keep full Y weight up to 1-px from edge for crisp scale
+            # tracking, while masking U/V on the outer 2-px border to eliminate chroma-bleed bias!
+            y_mask = np.ones((self.gh, self.gw), dtype=np.float32)
+            y_mask[0, :] = 0.0
+            y_mask[-1, :] = 0.0
+            y_mask[:, 0] = 0.0
+            y_mask[:, -1] = 0.0
+            uv_mask = np.ones((self.gh, self.gw), dtype=np.float32)
+            uv_m = min(2, max(1, min(self.gh, self.gw) // 6))
+            uv_mask[:uv_m, :] = 0.0
+            uv_mask[-uv_m:, :] = 0.0
+            uv_mask[:, :uv_m] = 0.0
+            uv_mask[:, -uv_m:] = 0.0
+            self.gn_channel_weights = np.stack(
+                [self.weight_mask * y_mask, self.weight_mask * uv_mask * 0.65, self.weight_mask * uv_mask * 0.65],
+                axis=2,
+            ).astype(np.float32)
         else:
-            self.gn_weight_mask = self.weight_mask.copy()
+            self.gn_channel_weights = np.stack(
+                [self.weight_mask, self.weight_mask * 0.65, self.weight_mask * 0.65],
+                axis=2,
+            ).astype(np.float32)
 
         # Exterior skirt coordinates (2-3 px ring outside ROI) for boundary scale anchoring
         # Used specifically to prevent scale drift on uniform/low-texture shapes AND improve scale precision
@@ -583,7 +598,7 @@ class SimilarityTargetModel:
 
         u = self.uu
         v = self.vv
-        base_w = self.gn_weight_mask
+        chan_w = self.gn_channel_weights
         t_flat = tmpl_f32.reshape(-1, 3)
 
         lam = 1e-2
@@ -599,40 +614,35 @@ class SimilarityTargetModel:
             iy = cv2.remap(gy_img, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
             if normalize_illum:
-                # Remove uniform additive luminance bias (protects against constant-size highlight)
+                # In YUV space, uniform brightness highlight shifts Y channel while keeping U/V stable!
                 m_b = in_b > 0.5
                 if np.any(m_b):
-                    diff_mean = np.mean(iw[m_b] - tmpl_f32[m_b], axis=0)
-                    if float(np.min(diff_mean)) > 10.0 and float(np.std(diff_mean)) < 25.0:
-                        iw = iw - float(np.mean(diff_mean))
+                    dy_mean = float(np.mean(iw[:, :, 0][m_b] - tmpl_f32[:, :, 0][m_b]))
+                    duv_mean = float(np.mean(np.abs(iw[:, :, 1:][m_b] - tmpl_f32[:, :, 1:][m_b])))
+                    if dy_mean > 10.0 and duv_mean < 16.0:
+                        iw = iw.copy()
+                        iw[:, :, 0] = iw[:, :, 0] - dy_mean
 
             # Residual: r = T - I(W(p)) so J * dp ≈ r
             res = (tmpl_f32 - iw).reshape(-1, 3)
             res_norm = np.linalg.norm(res, axis=1)
             # Huber weight
             huber_w = np.where(res_norm <= huber_tau, 1.0, huber_tau / np.maximum(res_norm, 1e-6))
-            w_pix = (base_w * in_b).reshape(-1) * huber_w
+            w_ch = (chan_w * in_b[:, :, None]).reshape(-1, 3) * huber_w[:, None]
 
             ix_f = ix.reshape(-1, 3)
             iy_f = iy.reshape(-1, 3)
             u_f = u.reshape(-1, 1)
             v_f = v.reshape(-1, 1)
 
-            # Columns of Jacobian w.r.t. [da, db, dcx, dcy]:
-            # dx'/da = u, dy'/da = v
-            # dx'/db = -v, dy'/db = u
-            # dx'/dcx = 1, dy'/dcx = 0
-            # dx'/dcy = 0, dy'/dcy = 1
             j_cx = ix_f
             j_cy = iy_f
             if allow_scale and allow_rotation:
                 j_a = ix_f * u_f + iy_f * v_f
                 j_b = -ix_f * v_f + iy_f * u_f
-                # Stack (N, 3, 4) -> (N*3, 4)
                 J = np.stack([j_a, j_b, j_cx, j_cy], axis=2).reshape(-1, 4)
                 n_dof = 4
             elif allow_scale and not allow_rotation:
-                # Optimize scale factor along current orientation (cos_t, sin_t): da = ds*c, db = ds*s
                 s_cur = max(1e-4, math.hypot(a, b))
                 ca, sa = a / s_cur, b / s_cur
                 j_s = ix_f * (ca * u_f - sa * v_f) + iy_f * (sa * u_f + ca * v_f)
@@ -642,7 +652,7 @@ class SimilarityTargetModel:
                 J = np.stack([j_cx, j_cy], axis=2).reshape(-1, 2)
                 n_dof = 2
 
-            w_rep = np.repeat(w_pix, 3)
+            w_rep = w_ch.reshape(-1)
             r_vec = res.reshape(-1)
             Jw = J * w_rep[:, None]
             H = Jw.T @ J
@@ -852,7 +862,7 @@ class SimilarityTargetModel:
     def refine_and_evaluate(
         self,
         frame_bgr: np.ndarray,
-        frame_blur: np.ndarray,
+        frame_yuv_blur: np.ndarray,
         gx_blur: np.ndarray,
         gy_blur: np.ndarray,
         gx_sharp: np.ndarray,
@@ -862,35 +872,37 @@ class SimilarityTargetModel:
         init_scale: float,
         init_angle_deg: float,
         prev_unwrapped_deg: Optional[float],
+        frame_yuv_sharp: Optional[np.ndarray] = None,
     ) -> SimilarityMatchResult:
-        """Run two-stage (blurred -> sharp) Gauss-Newton similarity refinement and evaluate."""
+        """Run two-stage (blurred -> sharp) YUV Gauss-Newton similarity refinement and evaluate."""
         allow_rot = self.orientation_observable
+        yuv_sharp = frame_yuv_sharp if frame_yuv_sharp is not None else cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2YUV).astype(np.float32)
         cx, cy, sc, ang = self._refine_gauss_newton_level(
-            frame_blur,
+            frame_yuv_blur,
             gx_blur,
             gy_blur,
-            self.template_blur,
+            self.template_yuv_blur,
             init_cx,
             init_cy,
             init_scale,
             init_angle_deg,
             max_iters=14,
-            huber_tau=30.0,
+            huber_tau=26.0,
             allow_rotation=allow_rot,
             allow_scale=True,
             normalize_illum=True,
         )
         cx, cy, sc, ang = self._refine_gauss_newton_level(
-            frame_bgr.astype(np.float32),
+            yuv_sharp,
             gx_sharp,
             gy_sharp,
-            self.template_bgr,
+            self.template_yuv,
             cx,
             cy,
             sc,
             ang,
             max_iters=16,
-            huber_tau=26.0,
+            huber_tau=22.0,
             allow_rotation=allow_rot,
             allow_scale=True,
             normalize_illum=True,
@@ -904,13 +916,13 @@ class SimilarityTargetModel:
 
 
 def prepare_frame_gradients(frame_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute blurred frame and Scharr/Sobel image gradients once per frame (shared across all targets!)."""
-    f32 = frame_bgr.astype(np.float32)
-    blur = cv2.GaussianBlur(f32, (0, 0), 1.5)
+    """Compute YUV blurred frame and gradients once per frame (luma Y is immune to yuv420p chroma bleed!)."""
+    yuv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2YUV).astype(np.float32)
+    blur = cv2.GaussianBlur(yuv, (0, 0), 1.5)
     gx_blur = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3, scale=0.125)
     gy_blur = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3, scale=0.125)
-    gx_sharp = cv2.Sobel(f32, cv2.CV_32F, 1, 0, ksize=3, scale=0.125)
-    gy_sharp = cv2.Sobel(f32, cv2.CV_32F, 0, 1, ksize=3, scale=0.125)
+    gx_sharp = cv2.Sobel(yuv, cv2.CV_32F, 1, 0, ksize=3, scale=0.125)
+    gy_sharp = cv2.Sobel(yuv, cv2.CV_32F, 0, 1, ksize=3, scale=0.125)
     return blur, gx_blur, gy_blur, gx_sharp, gy_sharp
 
 

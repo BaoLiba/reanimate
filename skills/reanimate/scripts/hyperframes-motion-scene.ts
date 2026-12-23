@@ -153,22 +153,41 @@ export function buildMotionSceneManifest(sceneDoc: any, opts: MotionSceneExportO
 
     // Preserve occlusion / non-tracked intervals in provenance (never counted as measured observations!)
     const obs: any[] = Array.isArray(tDoc.observations) ? tDoc.observations : [];
-    const predictedIntervals: { startFrame: number; endFrame: number; reason: string }[] = [];
+    const predictedIntervals: { startFrame: number; endFrame: number; startS: number; endS: number; reason: string }[] = [];
     let curStart: number | null = null;
+    let curStartMs = 0;
     let curReason = "";
-    for (const o of obs) {
+    for (let oi = 0; oi < obs.length; oi++) {
+      const o = obs[oi];
       if (o.status !== "tracked" && o.status !== "shot_outside") {
         if (curStart === null) {
           curStart = Number(o.frame);
+          curStartMs = Number(o.localTimeMs ?? o.sourceTimeMs ?? 0);
           curReason = String(o.reason || "unknown");
         }
       } else if (curStart !== null) {
-        predictedIntervals.push({ startFrame: curStart, endFrame: Number(o.frame) - 1, reason: curReason });
+        const prevO = obs[oi - 1];
+        const endMs = Number(prevO?.localTimeMs ?? prevO?.sourceTimeMs ?? curStartMs);
+        predictedIntervals.push({
+          startFrame: curStart,
+          endFrame: Number(prevO?.frame ?? curStart),
+          startS: +(curStartMs / 1000).toFixed(5),
+          endS: +(endMs / 1000).toFixed(5),
+          reason: curReason,
+        });
         curStart = null;
       }
     }
     if (curStart !== null && obs.length) {
-      predictedIntervals.push({ startFrame: curStart, endFrame: Number(obs[obs.length - 1].frame), reason: curReason });
+      const lastO = obs[obs.length - 1];
+      const endMs = Number(lastO.localTimeMs ?? lastO.sourceTimeMs ?? curStartMs);
+      predictedIntervals.push({
+        startFrame: curStart,
+        endFrame: Number(lastO.frame),
+        startS: +(curStartMs / 1000).toFixed(5),
+        endS: +(endMs / 1000).toFixed(5),
+        reason: curReason,
+      });
     }
 
     // Track visibility span (for targets born after frame 0 or hidden behind occluders)
@@ -279,7 +298,7 @@ export function renderMotionSceneHtml(manifest: any): string {
       : `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg" style="display:block;">
           <circle cx="${(w * 0.5).toFixed(2)}" cy="${(h * 0.5).toFixed(2)}" r="${(Math.min(w, h) * 0.48).toFixed(2)}" fill="var(--${varKey})" />
         </svg>`;
-    return `        <div id="${t.domId}" class="motion-target clip" data-target-id="${t.id}" data-layer="${t.layer}" data-start="0" data-duration="${totalDurS}" style="width:${w}px;height:${h}px;z-index:${t.zIndex};">${svg}</div>`;
+    return `        <div id="${t.domId}" class="motion-target" data-target-id="${t.id}" data-space="${t.layer}" style="width:${w}px;height:${h}px;z-index:${t.zIndex};">${svg}</div>`;
   };
 
   const cssVars = manifest.targets
@@ -300,6 +319,9 @@ export function renderMotionSceneHtml(manifest: any): string {
       height: t.height,
       initialPose: t.initialPose,
       curves: t.curves,
+      hiddenIntervals: (t.predictedIntervals || [])
+        .filter((iv: any) => iv.reason === "target_occluded" || iv.reason === "target_not_appeared" || iv.reason === "target_left_frame")
+        .map((iv: any) => [iv.startS, iv.endS]),
     })),
   });
 
@@ -519,13 +541,23 @@ ${screenTargets.map(renderTargetMarkup).join("\n")}
           const y = evalCurveAt(t.curves.y, tS, ampScale);
           const scale = evalCurveAt(t.curves.scale, tS, ampScale);
           const angleDeg = evalCurveAt(t.curves.angleDeg, tS, ampScale);
-          livePoses[t.id] = { x, y, scale, angleDeg };
+          let hidden = false;
+          if (Array.isArray(t.hiddenIntervals)) {
+            for (const [hs, he] of t.hiddenIntervals) {
+              if (tS >= hs - 0.002 && tS <= he + 0.002) {
+                hidden = true;
+                break;
+              }
+            }
+          }
+          livePoses[t.id] = { x, y, scale, angleDeg, hidden };
           gsap.set(el, {
             transformOrigin: "50% 50%",
             x: x - t.width * 0.5,
             y: y - t.height * 0.5,
             scale,
             rotation: angleDeg,
+            autoAlpha: hidden ? 0 : 1,
           });
         }
       }

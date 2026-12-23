@@ -352,16 +352,20 @@ def _solve_damped_spring_ab(
     y_rel: np.ndarray,
     alpha: float,
     omega_d: float,
+    anchor_a: Optional[float] = None,
 ) -> tuple[float, float, float]:
-    """Closed-form linear least squares for (A, B) in e^(-alpha*t)*(A*cos(w*t) + B*sin(w*t))."""
+    """Closed-form linear least squares for (A, B) in e^(-alpha*t)*(A*cos(w*t) + B*sin(w*t)).
+    When anchor_a is provided (measured displacement at release dt=0), softly anchors A to anchor_a
+    to prevent (A, alpha) collinearity from over-estimating damping rate alpha."""
     env = np.exp(-alpha * dt_s)
     phi1 = env * np.cos(omega_d * dt_s)
     phi2 = env * np.sin(omega_d * dt_s)
-    # 2x2 normal equations
-    h11 = float(np.dot(phi1, phi1)) + 1e-10
+    # 2x2 normal equations with optional continuity anchor on A at dt=0
+    anchor_w = 25.0 if anchor_a is not None else 0.0
+    h11 = float(np.dot(phi1, phi1)) + anchor_w + 1e-10
     h12 = float(np.dot(phi1, phi2))
     h22 = float(np.dot(phi2, phi2)) + 1e-10
-    g1 = float(np.dot(phi1, y_rel))
+    g1 = float(np.dot(phi1, y_rel)) + (anchor_w * float(anchor_a) if anchor_a is not None else 0.0)
     g2 = float(np.dot(phi2, y_rel))
     det = h11 * h22 - h12 * h12
     if abs(det) < 1e-12:
@@ -378,6 +382,7 @@ def _fit_damped_spring(
     y: np.ndarray,
     steady: float,
     release_ms: float,
+    anchor_a: Optional[float] = None,
 ) -> dict[str, Any]:
     """
     Global coarse-to-fine fit of y(t) = steady + exp(-alpha*dt)*(A*cos(wd*dt) + B*sin(wd*dt))
@@ -385,6 +390,8 @@ def _fit_damped_spring(
     """
     dt_s = np.maximum(0.0, (t_ms - release_ms) / 1000.0)
     y_rel = y - steady
+    eff_anchor = float(y_rel[0]) if anchor_a is None and len(y_rel) > 0 else anchor_a
+    anchor_w = 25.0 if eff_anchor is not None else 0.0
 
     best = (float("inf"), 3.0, 12.0, 0.0, 0.0)  # (rmse, alpha, wd, A, B)
 
@@ -396,10 +403,10 @@ def _fit_damped_spring(
         for wd in omegas:
             phi1 = env * np.cos(float(wd) * dt_s)
             phi2 = env * np.sin(float(wd) * dt_s)
-            h11 = float(np.dot(phi1, phi1)) + 1e-10
+            h11 = float(np.dot(phi1, phi1)) + anchor_w + 1e-10
             h12 = float(np.dot(phi1, phi2))
             h22 = float(np.dot(phi2, phi2)) + 1e-10
-            g1 = float(np.dot(phi1, y_rel))
+            g1 = float(np.dot(phi1, y_rel)) + (anchor_w * float(eff_anchor) if eff_anchor is not None else 0.0)
             g2 = float(np.dot(phi2, y_rel))
             det = h11 * h22 - h12 * h12
             if abs(det) < 1e-12:
@@ -423,7 +430,7 @@ def _fit_damped_spring(
                     continue
                 na = max(0.05, min(30.0, alpha + da))
                 nw = max(1.0, min(80.0, wd + dw))
-                cA, cB, c_rmse = _solve_damped_spring_ab(dt_s, y_rel, na, nw)
+                cA, cB, c_rmse = _solve_damped_spring_ab(dt_s, y_rel, na, nw, anchor_a=eff_anchor)
                 if c_rmse < rmse - 1e-7:
                     rmse, alpha, wd, A, B = c_rmse, na, nw, cA, cB
                     improved = True
