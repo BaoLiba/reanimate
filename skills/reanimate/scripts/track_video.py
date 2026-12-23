@@ -346,11 +346,13 @@ def classify_unknown_and_shot_coverage(
     shot_info: Optional[dict[str, Any]],
 ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], dict[str, int]]:
     """
-    P4-1: Annotate every observation with shotIndex and classify unknown frames into:
-      - shot_boundary_outside: frame belongs to a different shot than init_frame's shot
-      - target_not_appeared:   inside active shot, before target first becomes tracked
-      - target_occluded:       inside active shot, temporary loss between first and last tracked frame (recovers)
-      - tracking_failed:       inside active shot, unrecovered loss (tail loss or no sustained lock)
+    P4-1 / P4-B03: Annotate every observation with shotIndex and classify unknown frames into:
+      - shot_boundary_outside:        frame belongs to a different shot than init_frame's shot (from shot detector)
+      - target_not_appeared_inferred: inside active shot, before target first becomes tracked
+                                      (inferred from temporal position only, NOT physical presence detection)
+      - target_occluded_inferred:     inside active shot, temporary loss between first and last tracked frame
+                                      (inferred from temporal recovery only, NOT physical occlusion recognition)
+      - tracking_failed:              inside active shot, unrecovered loss (tail loss or no sustained lock)
 
     Preserves full-video trackingRatio AND reports activeShot coverage over the ENTIRE detected shot
     (NEVER trimming tracking_failed frames post-hoc to inflate coverage).
@@ -390,13 +392,13 @@ def classify_unknown_and_shot_coverage(
 
     reason_counts = {
         "shot_boundary_outside": 0,
-        "target_not_appeared": 0,
-        "target_occluded": 0,
+        "target_not_appeared_inferred": 0,
+        "target_occluded_inferred": 0,
         "tracking_failed": 0,
     }
     shot_reason_counts = {
-        "target_not_appeared": 0,
-        "target_occluded": 0,
+        "target_not_appeared_inferred": 0,
+        "target_occluded_inferred": 0,
         "tracking_failed": 0,
     }
 
@@ -405,18 +407,25 @@ def classify_unknown_and_shot_coverage(
         o["shotIndex"] = frame_to_shot.get(f, 0)
         if o["status"] == "tracked":
             o["reason"] = None
+            o["reasonBasis"] = None
             continue
         if f < s_start or f > s_end:
             reason = "shot_boundary_outside"
+            basis = "shot_boundary_detector"
         elif first_in_shot is None or len(in_shot_tracked) <= 1:
             reason = "tracking_failed"
+            basis = "temporal_position_inferred"
         elif f < first_in_shot:
-            reason = "target_not_appeared"
+            reason = "target_not_appeared_inferred"
+            basis = "temporal_position_inferred"
         elif f > last_in_shot:
             reason = "tracking_failed"
+            basis = "temporal_position_inferred"
         else:
-            reason = "target_occluded"
+            reason = "target_occluded_inferred"
+            basis = "temporal_position_inferred"
         o["reason"] = reason
+        o["reasonBasis"] = basis
         reason_counts[reason] += 1
         if reason in shot_reason_counts:
             shot_reason_counts[reason] += 1
@@ -437,6 +446,7 @@ def classify_unknown_and_shot_coverage(
         "unknownFrames": shot_unknown_count,
         "coverage": round(shot_tracked_count / float(shot_frame_count), 4),
         "unknownReasonCounts": shot_reason_counts,
+        "reasonInferenceNote": "target_not_appeared_inferred and target_occluded_inferred are inferred strictly from temporal tracking order inside the shot, not physical occlusion recognition",
         "basis": "auto-detected-shot-boundary-untrimmed",
     }
 

@@ -10,6 +10,7 @@ import {
   buildTimeoutTrajectoryComparison,
   renderVerificationMarkdown,
 } from "./hyperframes-export.ts";
+import { evaluateUiMotionAgainstReference } from "./ui-motion-eval.ts";
 
 // P4 regression & fixture test suite (P4-0 streaming compare & timeout isolation,
 // P4-1 shot boundary detection & unknown reason classification, P4-2 UI progress bar & scanner sweep).
@@ -267,11 +268,15 @@ out.release()
   assert.equal(vt.summary.effectiveActionInterval.includesUnrecoveredTailLoss, true);
   assert.ok(vt.summary.effectiveActionInterval.coverage < 0.65, "must never drop tracking_failed tail to inflate coverage");
 
-  // Exact unknown reason classification
+  // Exact unknown reason classification (P4-B03: temporal-position reasons explicitly marked `_inferred`)
   assert.equal(vt.summary.unknownReasonCounts.shot_boundary_outside, 15);
-  assert.equal(vt.summary.unknownReasonCounts.target_not_appeared, 3);
-  assert.equal(vt.summary.unknownReasonCounts.target_occluded, 3);
+  assert.equal(vt.summary.unknownReasonCounts.target_not_appeared_inferred, 3);
+  assert.equal(vt.summary.unknownReasonCounts.target_occluded_inferred, 3);
   assert.equal(vt.summary.unknownReasonCounts.tracking_failed, 8);
+  assert.match(vt.summary.activeShot.reasonInferenceNote, /not physical occlusion/i);
+  const inferredObs = vt.observations.filter((o) => o.reason === "target_occluded_inferred");
+  assert.equal(inferredObs.length, 3);
+  assert.equal(inferredObs[0].reasonBasis, "temporal_position_inferred");
 });
 
 // ============================================================================
@@ -460,4 +465,532 @@ out.release()
   const html = readFileSync(join(hfDir, "index.html"), "utf8");
   assert.match(html, /clipPath/);
   assert.match(html, /scan-beam/);
+});
+
+// ============================================================================
+// P4-B01: UI Motion verify dispatch, independent reference vs self-only, maskReveal=false
+// ============================================================================
+
+test("P4-B01: maskReveal=false emits beam-only (no clip-path/reveal) and verify dispatches ui-motion manifest cleanly", (t) => {
+  assert.ok(PY, "OpenCV + numpy required");
+  const root = mkdtempSync(join(tmpdir(), "reanimate p4-b01 "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // Build a beam-only scanner sweep (maskReveal=false: uniform dark background before & after beam)
+  const beamVid = join(root, "beam_only.avi");
+  const pyGen = `
+import cv2, math, numpy as np
+out = cv2.VideoWriter(r"${beamVid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (200, 240))
+for i in range(25):
+    u = max(0.0, min(1.0, (i - 5) / 15.0))
+    sy = int(round(20 + 200 * u))
+    img = np.full((240, 200, 3), (30, 26, 36), dtype=np.uint8)
+    cv2.rectangle(img, (0, max(0, sy - 4)), (200, min(239, sy + 4)), (255, 240, 120), -1)
+    cv2.line(img, (0, sy), (200, sy), (255, 255, 255), 2)
+    out.write(img)
+out.release()
+`;
+  const gen = spawnSync(PY.cmd, [...PY.prefix, "-c", pyGen], { encoding: "utf8" });
+  assert.equal(gen.status, 0, gen.stderr);
+
+  const uiOut = join(root, "ui-beam");
+  const r = runBun("analyze-ui-motion.ts", ["--in", beamVid, "--out", uiOut, "--kind", "scanner-sweep", "--axis", "y", "--no-detect-shots"]);
+  assert.equal(r.status, 0, r.stderr);
+  const um = JSON.parse(readFileSync(join(uiOut, "ui-motion.json"), "utf8"));
+  assert.equal(um.maskReveal, false);
+  assert.equal(um.hyperframesPrimitive, "beam-only");
+
+  // Generate HyperFrames project and verify NO clipPath / #reveal-layer when maskReveal=false
+  const projDir = join(root, "hf-beam");
+  const g = runBun("hyperframes-export.ts", ["generate", "--out", projDir, "--ui-motion", join(uiOut, "ui-motion.json")]);
+  assert.equal(g.status, 0, g.stderr);
+  const html = readFileSync(join(projDir, "index.html"), "utf8");
+  assert.match(html, /scan-beam/);
+  assert.doesNotMatch(html, /reveal-layer/);
+  assert.doesNotMatch(html, /clipPath|clip-path/);
+
+  // Create a real local stub hyperframes CLI (.mjs) that passes check and writes beamVid to --output
+  // so verify's schema dispatch, re-analysis, self-only guard, and independent-ref PASS run in CI without global HF
+  const stubHf = join(root, "stub-hf.mjs");
+  writeFileSync(
+    stubHf,
+    `import { copyFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("0.0.0-stub"); process.exit(0); }
+if (args[0] === "check") { console.log(JSON.stringify({ ok: true })); process.exit(0); }
+if (args[0] === "render") {
+  const idx = args.indexOf("--output");
+  copyFileSync(${JSON.stringify(beamVid)}, args[idx + 1]);
+  process.exit(0);
+}
+process.exit(1);
+`,
+    "utf8"
+  );
+
+  // 1) Verify WITHOUT independent reference -> MUST be self-consistency-only (NEVER reference PASS!)
+  const selfVerDir = join(root, "ver-self");
+  const vSelf = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--out", selfVerDir, "--hyperframes", stubHf,
+  ]);
+  assert.equal(vSelf.status, 0, vSelf.stderr);
+  const repSelf = JSON.parse(readFileSync(join(selfVerDir, "verification-report.json"), "utf8"));
+  assert.equal(repSelf.manifestSchema, "reanimate.hyperframes.ui-motion.manifest.v1");
+  assert.equal(repSelf.variants[0].uiMotionComparison.verificationMode, "self-consistency-only");
+  assert.equal(repSelf.variants[0].uiMotionComparison.passReferenceMatch, null);
+  assert.equal(repSelf.variants[0].uiMotionComparison.passUiMotion, null);
+  const mdSelf = readFileSync(join(selfVerDir, "verification-report.md"), "utf8");
+  assert.match(mdSelf, /SELF-ONLY/);
+  assert.doesNotMatch(mdSelf, /\| PASS \|$/m);
+
+  // 2) Verify WITH independent ground-truth reference -> MUST PASS with maskReveal=false verified
+  const gtRefPath = join(root, "gt-beam.json");
+  writeFileSync(
+    gtRefPath,
+    JSON.stringify({
+      schema: "reanimate.ui-motion.reference.v1",
+      source: "ground-truth-fixture",
+      kind: "scanner-sweep",
+      axis: "y",
+      axisSizePx: 240,
+      fps: 25,
+      maskReveal: false,
+      expectedTurnCount: 0,
+      expectedSegments: [{ direction: "increasing", localStartMs: 200, localEndMs: 800, easingFamily: "linear" }],
+      samples: Array.from({ length: 25 }, (_, i) => ({
+        frame: i,
+        localTimeMs: i * 40,
+        frontPx: 20 + 200 * Math.max(0, Math.min(1, (i - 5) / 15)),
+      })),
+    }),
+    "utf8"
+  );
+  const gtVerDir = join(root, "ver-gt");
+  const vGt = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--out", gtVerDir, "--ref-ui-ground-truth", gtRefPath, "--hyperframes", stubHf,
+  ]);
+  assert.equal(vGt.status, 0, vGt.stderr);
+  const repGt = JSON.parse(readFileSync(join(gtVerDir, "verification-report.json"), "utf8"));
+  const uiCmp = repGt.variants[0].uiMotionComparison;
+  assert.equal(uiCmp.verificationMode, "independent-reference-match");
+  assert.equal(uiCmp.passReferenceMatch, true, JSON.stringify(uiCmp.failReasons));
+  assert.equal(uiCmp.passUiMotion, true);
+  assert.equal(uiCmp.segments.maskRevealRendered, false);
+  assert.equal(uiCmp.segments.maskRevealMatch, true);
+});
+
+// ============================================================================
+// P4-B02: Non-first-shot timebase (25fps, 75f, shot #50..#74 [2000ms], action #55..#70 [2200..2800ms])
+// ============================================================================
+
+test("P4-B02: non-first-shot progress-bar & scanner-sweep use 1000ms duration and local 200..800ms (600ms)", (t) => {
+  assert.ok(PY, "OpenCV + numpy required for P4-B02");
+  const root = mkdtempSync(join(tmpdir(), "reanimate p4-b02 "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const barVid = join(root, "nonfirst_bar.avi");
+  const scanVid = join(root, "nonfirst_scan.avi");
+  const pyGen = `
+import cv2, numpy as np
+
+# 25fps, 75 frames (#0..#74):
+# - Shot 0 (#0..#49, 0..1960ms): bright orange scene (distinct from Shot 1)
+# - Shot 1 (#50..#74, 2000..2960ms, inclusive duration=1000ms):
+#   Motion strictly on #55..#70 (2200..2800ms -> local 200..800ms, duration 600ms)
+
+# 1) Progress bar (400x120)
+w1 = cv2.VideoWriter(r"${barVid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (400, 120))
+for i in range(75):
+    if i < 50:
+        img = np.full((120, 400, 3), (40, 165, 245), dtype=np.uint8)
+        cv2.circle(img, (80 + (i % 20) * 8, 60), 28, (255, 255, 255), -1)
+    else:
+        img = np.full((120, 400, 3), (36, 26, 20), dtype=np.uint8)
+        cv2.rectangle(img, (40, 44), (360, 76), (55, 45, 40), -1)
+        u = max(0.0, min(1.0, (i - 55) / 15.0))
+        xf = int(round(40 + 320 * u))
+        if xf > 40:
+            cv2.rectangle(img, (40, 46), (xf, 74), (65, 195, 250), -1)
+    w1.write(img)
+w1.release()
+
+# 2) Scanner sweep (200x240, beam-only)
+w2 = cv2.VideoWriter(r"${scanVid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (200, 240))
+for i in range(75):
+    if i < 50:
+        img = np.full((240, 200, 3), (30, 180, 240), dtype=np.uint8)
+        cv2.rectangle(img, (20, 20), (180, 220), (15, 110, 210), -1)
+    else:
+        img = np.full((240, 200, 3), (28, 24, 34), dtype=np.uint8)
+        u = max(0.0, min(1.0, (i - 55) / 15.0))
+        sy = int(round(20 + 200 * u))
+        cv2.rectangle(img, (0, max(0, sy - 4)), (200, min(239, sy + 4)), (255, 240, 120), -1)
+        cv2.line(img, (0, sy), (200, sy), (255, 255, 255), 2)
+    w2.write(img)
+w2.release()
+`;
+  const gen = spawnSync(PY.cmd, [...PY.prefix, "-c", pyGen], { encoding: "utf8" });
+  assert.equal(gen.status, 0, gen.stderr);
+
+  for (const [label, vid, extraArgs] of [
+    ["bar", barVid, ["--kind", "progress-bar", "--roi", "36,42,328,36"]],
+    ["scan", scanVid, ["--kind", "scanner-sweep", "--axis", "y"]],
+  ]) {
+    const anOut = join(root, `an-${label}`);
+    const r = runBun("analyze-ui-motion.ts", ["--in", vid, "--out", anOut, "--init-frame", "52", ...extraArgs]);
+    assert.equal(r.status, 0, `${label} analyze failed: ${r.stderr}`);
+    const um = JSON.parse(readFileSync(join(anOut, "ui-motion.json"), "utf8"));
+
+    assert.equal(um.activeShot.startFrame, 50, `${label} startFrame`);
+    assert.equal(um.activeShot.endFrame, 74, `${label} endFrame`);
+    assert.equal(um.activeShot.sourceStartMs, 2000, `${label} sourceStartMs`);
+    assert.equal(um.activeShot.durationMs, 1000, `${label} inclusive shot durationMs (incl. 40ms last frame)`);
+    assert.equal(um.segments.length, 1);
+
+    const seg = um.segments[0];
+    assert.ok(Math.abs(seg.sourceStartMs - 2200) <= 40, `${label} sourceStartMs=${seg.sourceStartMs}`);
+    assert.ok(Math.abs(seg.sourceEndMs - 2800) <= 40, `${label} sourceEndMs=${seg.sourceEndMs}`);
+    assert.ok(Math.abs(seg.localStartMs - 200) <= 40, `${label} localStartMs=${seg.localStartMs}`);
+    assert.ok(Math.abs(seg.localEndMs - 800) <= 40, `${label} localEndMs=${seg.localEndMs}`);
+    assert.ok(Math.abs(seg.durationMs - 600) <= 40, `${label} durationMs=${seg.durationMs}`);
+
+    // Default shot-local HyperFrames project
+    const hfLocal = join(root, `hf-local-${label}`);
+    const gLoc = runBun("hyperframes-export.ts", ["generate", "--out", hfLocal, "--ui-motion", join(anOut, "ui-motion.json")]);
+    assert.equal(gLoc.status, 0, gLoc.stderr);
+    const manLoc = JSON.parse(readFileSync(join(hfLocal, "motion-manifest.json"), "utf8"));
+    assert.equal(manLoc.timelineMode, "shot-local");
+    assert.equal(manLoc.timebase.totalDurationMs, 1000);
+    assert.ok(Math.abs(manLoc.segments[0].startMs - 200) <= 40);
+    assert.ok(Math.abs(manLoc.segments[0].endMs - 800) <= 40);
+    assert.ok(Math.abs(manLoc.segments[0].durationMs - 600) <= 40);
+    assert.ok(Math.abs(manLoc.segments[0].sourceStartMs - 2200) <= 40);
+    assert.ok(Math.abs(manLoc.segments[0].sourceEndMs - 2800) <= 40);
+
+    // Explicit full-video mode keeps source timebase cleanly separated
+    const hfFull = join(root, `hf-full-${label}`);
+    const gFull = runBun("hyperframes-export.ts", [
+      "generate", "--out", hfFull, "--ui-motion", join(anOut, "ui-motion.json"), "--timeline-mode", "full-video",
+    ]);
+    assert.equal(gFull.status, 0, gFull.stderr);
+    const manFull = JSON.parse(readFileSync(join(hfFull, "motion-manifest.json"), "utf8"));
+    assert.equal(manFull.timelineMode, "full-video");
+    assert.equal(manFull.timebase.totalDurationMs, 3000);
+    assert.ok(Math.abs(manFull.segments[0].startMs - 2200) <= 40);
+
+    // Out-of-bounds broken timeline must throw, NEVER silently clip!
+    const badFile = join(root, `bad-${label}.json`);
+    const badUm = JSON.parse(JSON.stringify(um));
+    badUm.segments[0].localStartMs = 2200;
+    badUm.segments[0].localEndMs = 2800;
+    writeFileSync(badFile, JSON.stringify(badUm), "utf8");
+    const gBad = runBun("hyperframes-export.ts", ["generate", "--out", join(root, `hf-bad-${label}`), "--ui-motion", badFile]);
+    assert.notEqual(gBad.status, 0, "broken timeline exceeding project duration must fail, never silently clip");
+  }
+});
+
+// ============================================================================
+// P4-B03: Honest UI coverage & negative fixtures (disappearance, black, static, glare, bar occlusion)
+// ============================================================================
+
+test("P4-B03: 5-frame scanner disappearance, brief predicted gap, all-black, static highlight, random glare, and bar occlusion", (t) => {
+  assert.ok(PY, "OpenCV + numpy required for P4-B03");
+  const root = mkdtempSync(join(tmpdir(), "reanimate p4-b03 "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const gap5Vid = join(root, "scan_gap5.avi");
+  const gap2Vid = join(root, "scan_gap2.avi");
+  const blackVid = join(root, "all_black.avi");
+  const staticVid = join(root, "static_highlight.avi");
+  const glareVid = join(root, "random_glare.avi");
+  const barOccVid = join(root, "bar_occluded.avi");
+
+  const pyGen = `
+import cv2, numpy as np
+rng = np.random.default_rng(42)
+
+# 1) 25-frame scanner with 5 middle frames (#10..#14) completely disappeared
+w = cv2.VideoWriter(r"${gap5Vid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (200, 240))
+for i in range(25):
+    img = np.full((240, 200, 3), (30, 28, 36), dtype=np.uint8)
+    if not (10 <= i <= 14):
+        sy = int(round(20 + 200 * (i / 24.0)))
+        cv2.rectangle(img, (0, max(0, sy - 4)), (200, min(239, sy + 4)), (255, 240, 120), -1)
+        cv2.line(img, (0, sy), (200, sy), (255, 255, 255), 2)
+    w.write(img)
+w.release()
+
+# 2) 25-frame scanner with brief 2-frame disappearance (#11..#12 -> predicted, NOT counted in observed coverage)
+w = cv2.VideoWriter(r"${gap2Vid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (200, 240))
+for i in range(25):
+    img = np.full((240, 200, 3), (30, 28, 36), dtype=np.uint8)
+    if i not in (11, 12):
+        sy = int(round(20 + 200 * (i / 24.0)))
+        cv2.rectangle(img, (0, max(0, sy - 4)), (200, min(239, sy + 4)), (255, 240, 120), -1)
+        cv2.line(img, (0, sy), (200, sy), (255, 255, 255), 2)
+    w.write(img)
+w.release()
+
+# 3) All-black 20 frames
+w = cv2.VideoWriter(r"${blackVid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (200, 240))
+for _ in range(20):
+    w.write(np.zeros((240, 200, 3), dtype=np.uint8))
+w.release()
+
+# 4) Static bright highlight bar that never moves
+w = cv2.VideoWriter(r"${staticVid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (200, 240))
+for _ in range(20):
+    img = np.full((240, 200, 3), (30, 28, 36), dtype=np.uint8)
+    cv2.rectangle(img, (0, 116), (200, 124), (255, 255, 255), -1)
+    w.write(img)
+w.release()
+
+# 5) Random localized reflections / erratic glare flashes
+w = cv2.VideoWriter(r"${glareVid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (200, 240))
+for i in range(24):
+    img = np.full((240, 200, 3), (26, 26, 32), dtype=np.uint8)
+    if i % 2 == 0:
+        cx = int(rng.integers(20, 180))
+        cy = int(rng.integers(20, 220))
+        cv2.circle(img, (cx, cy), 14, (255, 255, 255), -1)
+    w.write(img)
+w.release()
+
+# 6) Progress bar with local occlusion (bright magenta badge covering bar on 6 frames #14..#19)
+w = cv2.VideoWriter(r"${barOccVid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (400, 120))
+for i in range(30):
+    img = np.full((120, 400, 3), (36, 26, 20), dtype=np.uint8)
+    cv2.rectangle(img, (40, 44), (360, 76), (55, 45, 40), -1)
+    u = max(0.0, min(1.0, (i - 3) / 22.0))
+    xf = int(round(40 + 320 * u))
+    if xf > 40:
+        cv2.rectangle(img, (40, 46), (xf, 74), (65, 195, 250), -1)
+    if 14 <= i <= 19:
+        cv2.rectangle(img, (130, 30), (270, 90), (240, 20, 230), -1)
+    w.write(img)
+w.release()
+`;
+  const gen = spawnSync(PY.cmd, [...PY.prefix, "-c", pyGen], { encoding: "utf8" });
+  assert.equal(gen.status, 0, gen.stderr);
+
+  // 1) 5-frame scanner disappearance -> coverage <= 0.80, disappeared frames NOT tracked, MUST FAIL 95% gate
+  const outGap5 = join(root, "out-gap5");
+  const r1 = runBun("analyze-ui-motion.ts", ["--in", gap5Vid, "--out", outGap5, "--kind", "scanner-sweep", "--axis", "y", "--no-detect-shots"]);
+  assert.equal(r1.status, 0, r1.stderr);
+  const umGap5 = JSON.parse(readFileSync(join(outGap5, "ui-motion.json"), "utf8"));
+  assert.ok(umGap5.summary.activeShotCoverage <= 0.8, `expected coverage <= 0.80, got ${umGap5.summary.activeShotCoverage}`);
+  for (let f = 10; f <= 14; f++) {
+    assert.notEqual(umGap5.observations[f].status, "tracked", `disappeared frame #${f} must NEVER be tracked`);
+    assert.equal(umGap5.observations[f].frontPx, null);
+  }
+  const evalGap5 = evaluateUiMotionAgainstReference({
+    renderedAnalysis: umGap5,
+    manifest: { kind: "scanner-sweep", axis: "y", maskReveal: false, inputResolution: { width: 200, height: 240 }, timebase: { fps: 25 }, segments: umGap5.segments },
+    independentReference: {
+      schema: "reanimate.ui-motion.reference.v1",
+      source: "ground-truth-fixture",
+      kind: "scanner-sweep",
+      axis: "y",
+      axisSizePx: 240,
+      fps: 25,
+      maskReveal: false,
+      expectedTurnCount: 0,
+      expectedSegments: [{ direction: "increasing", localStartMs: 0, localEndMs: 960, easingFamily: "linear" }],
+      samples: Array.from({ length: 25 }, (_, i) => ({ frame: i, localTimeMs: i * 40, frontPx: 20 + 200 * (i / 24) })),
+    },
+  });
+  assert.equal(evalGap5.coverage.passCoverage, false, "5-frame disappearance MUST FAIL 95% coverage threshold");
+  assert.equal(evalGap5.passUiMotion, false);
+
+  // 2) Brief 2-frame disappearance -> predicted status, excluded from observed coverage (23/25 = 0.92 < 0.95)
+  const outGap2 = join(root, "out-gap2");
+  const r2 = runBun("analyze-ui-motion.ts", ["--in", gap2Vid, "--out", outGap2, "--kind", "scanner-sweep", "--axis", "y", "--no-detect-shots"]);
+  assert.equal(r2.status, 0, r2.stderr);
+  const umGap2 = JSON.parse(readFileSync(join(outGap2, "ui-motion.json"), "utf8"));
+  assert.equal(umGap2.observations[11].status, "predicted");
+  assert.equal(umGap2.observations[12].status, "predicted");
+  assert.equal(umGap2.observations[11].frontPx, null, "predicted frame must keep observed frontPx null");
+  assert.ok(typeof umGap2.observations[11].predictedFrontPx === "number");
+  assert.ok(umGap2.summary.activeShotCoverage <= 23 / 25 + 1e-4, `predicted frames must NOT inflate observed coverage (${umGap2.summary.activeShotCoverage})`);
+
+  // 3) All-black -> 0% coverage
+  const outBlack = join(root, "out-black");
+  const r3 = runBun("analyze-ui-motion.ts", ["--in", blackVid, "--out", outBlack, "--kind", "scanner-sweep", "--axis", "y", "--no-detect-shots"]);
+  assert.equal(r3.status, 0, r3.stderr);
+  const umBlack = JSON.parse(readFileSync(join(outBlack, "ui-motion.json"), "utf8"));
+  assert.equal(umBlack.summary.activeShotCoverage, 0);
+  assert.equal(umBlack.summary.observedFrames, 0);
+
+  // 4) Static highlight -> 0% coverage
+  const outStatic = join(root, "out-static");
+  const r4 = runBun("analyze-ui-motion.ts", ["--in", staticVid, "--out", outStatic, "--kind", "scanner-sweep", "--axis", "y", "--no-detect-shots"]);
+  assert.equal(r4.status, 0, r4.stderr);
+  const umStatic = JSON.parse(readFileSync(join(outStatic, "ui-motion.json"), "utf8"));
+  assert.equal(umStatic.summary.activeShotCoverage, 0);
+  assert.equal(umStatic.summary.observedFrames, 0);
+  assert.equal(umStatic.summary.signalFailureReason, "static_highlight_no_motion");
+
+  // 5) Random glare -> 0% coverage (must NOT fake tracked scanner)
+  const outGlare = join(root, "out-glare");
+  const r5 = runBun("analyze-ui-motion.ts", ["--in", glareVid, "--out", outGlare, "--kind", "scanner-sweep", "--axis", "y", "--no-detect-shots"]);
+  assert.equal(r5.status, 0, r5.stderr);
+  const umGlare = JSON.parse(readFileSync(join(outGlare, "ui-motion.json"), "utf8"));
+  assert.ok(umGlare.summary.activeShotCoverage < 0.25, `random glare should not produce high coverage, got ${umGlare.summary.activeShotCoverage}`);
+
+  // 6) Progress bar with 6 locally occluded frames (#14..#19) -> occluded frames NOT tracked, coverage <= 24/30 = 0.80
+  const outBarOcc = join(root, "out-bar-occ");
+  const r6 = runBun("analyze-ui-motion.ts", ["--in", barOccVid, "--out", outBarOcc, "--kind", "progress-bar", "--roi", "36,42,328,36", "--no-detect-shots"]);
+  assert.equal(r6.status, 0, r6.stderr);
+  const umBarOcc = JSON.parse(readFileSync(join(outBarOcc, "ui-motion.json"), "utf8"));
+  assert.ok(umBarOcc.summary.activeShotCoverage <= 24 / 30 + 1e-4, `occluded bar coverage must be <= 0.80, got ${umBarOcc.summary.activeShotCoverage}`);
+  for (let f = 14; f <= 19; f++) {
+    assert.notEqual(umBarOcc.observations[f].status, "tracked", `occluded bar frame #${f} must NOT be tracked`);
+  }
+});
+
+// ============================================================================
+// P4-B04: Real subprocess timeout injection, preview mode flag, stale artifact isolation
+// ============================================================================
+
+test("P4-B04: real subprocess timeouts (check/render/compare/easing), preview badge, and stale artifact cleanup", (t) => {
+  assert.ok(PY, "OpenCV + numpy required for P4-B04 subprocess test");
+  const root = mkdtempSync(join(tmpdir(), "reanimate p4-b04 "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // Build a real 30-frame 320x180 dot motion video + ref frames + ref track
+  const refVid = join(root, "dot.avi");
+  const refFrames = join(root, "ref-frames");
+  mkdirSync(refFrames);
+  const pyGen = `
+import cv2, os, numpy as np
+out = cv2.VideoWriter(r"${refVid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (320, 180))
+for i in range(30):
+    img = np.full((180, 320, 3), (54, 37, 24), dtype=np.uint8)
+    u = max(0.0, min(1.0, (i - 5) / 15.0))
+    cx = int(round(40 + 200 * u))
+    cv2.circle(img, (cx, 90), 20, (89, 186, 255), -1)
+    out.write(img)
+    cv2.imwrite(os.path.join(r"${refFrames}", f"{i:04d}.png"), img)
+out.release()
+`;
+  const gen = spawnSync(PY.cmd, [...PY.prefix, "-c", pyGen], { encoding: "utf8" });
+  assert.equal(gen.status, 0, gen.stderr);
+
+  const trkRef = join(root, "ref-trk");
+  const tr = runBun("track-video.ts", ["--in", refVid, "--roi", "20,70,40,40", "--out", trkRef, "--selector", "#dot", "--prop", "x"]);
+  assert.equal(tr.status, 0, tr.stderr);
+
+  const projDir = join(root, "proj");
+  const gp = runBun("hyperframes-export.ts", [
+    "generate", "--out", projDir, "--video-track", join(trkRef, "video-track.json"),
+    "--start-ms", "200", "--motion-duration-ms", "600", "--dx", "200", "--dy", "0", "--ease", "linear",
+  ]);
+  assert.equal(gp.status, 0, gp.stderr);
+
+  // Stub hyperframes CLI controlled by env/filename behavior (real OS child process!)
+  const makeStub = (name, mode) => {
+    const p = join(root, `${name}.mjs`);
+    writeFileSync(
+      p,
+      `import { copyFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("0.0.0-stub"); process.exit(0); }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+if (args[0] === "check") {
+  if (${JSON.stringify(mode)} === "sleep-check") await sleep(2000);
+  console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+if (args[0] === "render") {
+  if (${JSON.stringify(mode)} === "sleep-render") await sleep(2000);
+  const idx = args.indexOf("--output");
+  copyFileSync(${JSON.stringify(refVid)}, args[idx + 1]);
+  process.exit(0);
+}
+process.exit(1);
+`,
+      "utf8"
+    );
+    return p;
+  };
+
+  const stubSleepCheck = makeStub("stub-sleep-check", "sleep-check");
+  const stubSleepRender = makeStub("stub-sleep-render", "sleep-render");
+  const stubFast = makeStub("stub-fast", "fast");
+
+  // 1) Real check subprocess timeout -> check=timeout, render=not_run (NOT render timeout!), overall=timeout_preflight (NOT failed_preflight!)
+  const outDirReuse = join(root, "ver-reuse");
+  // First seed a stale PASS report, stale render.mp4, AND an unrelated user file to prove stale cleanup preserves user files!
+  mkdirSync(join(outDirReuse, "original"), { recursive: true });
+  writeFileSync(join(outDirReuse, "verification-report.json"), JSON.stringify({ overallStatus: "completed", stale: true }), "utf8");
+  writeFileSync(join(outDirReuse, "original", "render.mp4"), "stale-bytes", "utf8");
+  writeFileSync(join(outDirReuse, "user-keep.txt"), "keep-me", "utf8");
+
+  const rCheckTo = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", refFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outDirReuse, "--hyperframes", stubSleepCheck, "--check-timeout-ms", "200",
+  ]);
+  assert.equal(rCheckTo.status, 0, rCheckTo.stderr);
+  const repCheckTo = JSON.parse(readFileSync(join(outDirReuse, "verification-report.json"), "utf8"));
+  assert.equal(repCheckTo.overallStatus, "timeout_preflight");
+  assert.equal(repCheckTo.variants[0].checkStatus, "timeout");
+  assert.equal(repCheckTo.variants[0].stages.check.status, "timeout");
+  assert.equal(repCheckTo.variants[0].stages.render.status, "not_run");
+  assert.equal(repCheckTo.variants[0].renderStatus, "not_run");
+  assert.equal(existsSync(join(outDirReuse, "original", "render.mp4")), false, "stale render.mp4 must be cleaned");
+  assert.equal(readFileSync(join(outDirReuse, "user-keep.txt"), "utf8"), "keep-me", "unrelated user file must remain intact");
+  const mdCheckTo = readFileSync(join(outDirReuse, "verification-report.md"), "utf8");
+  assert.match(mdCheckTo, /Overall Status: `timeout_preflight`/);
+  assert.match(mdCheckTo, /\| original \| `timeout` \| `not_run` \| `not_run` \| `not_run` \| `not_run` \| `not_run` \|/);
+
+  // 2) Real render subprocess timeout -> check=passed, render=timeout, downstream=not_run
+  const outRenderTo = join(root, "ver-render-to");
+  const rRenderTo = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", refFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outRenderTo, "--hyperframes", stubSleepRender, "--render-timeout-ms", "200",
+  ]);
+  assert.equal(rRenderTo.status, 0, rRenderTo.stderr);
+  const repRenderTo = JSON.parse(readFileSync(join(outRenderTo, "verification-report.json"), "utf8"));
+  assert.equal(repRenderTo.overallStatus, "completed_with_timeout");
+  assert.equal(repRenderTo.variants[0].stages.check.status, "passed");
+  assert.equal(repRenderTo.variants[0].stages.render.status, "timeout");
+  assert.equal(repRenderTo.variants[0].stages.frames.status, "not_run");
+  assert.equal(repRenderTo.variants[0].stages.compare.status, "not_run");
+  assert.equal(repRenderTo.variants[0].stages.track.status, "not_run");
+  assert.equal(repRenderTo.variants[0].stages.easing.status, "not_run");
+
+  // 3) Real compare subprocess timeout (5ms) -> compare=timeout, UNVERIFIED_TIMEOUT, BUT track & easing STILL PASS!
+  const outCmpTo = join(root, "ver-cmp-to");
+  const rCmpTo = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", refFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outCmpTo, "--hyperframes", stubFast, "--compare-timeout-ms", "5",
+  ]);
+  assert.equal(rCmpTo.status, 0, rCmpTo.stderr);
+  const repCmpTo = JSON.parse(readFileSync(join(outCmpTo, "verification-report.json"), "utf8"));
+  assert.equal(repCmpTo.overallStatus, "completed_with_timeout");
+  assert.equal(repCmpTo.variants[0].stages.compare.status, "timeout");
+  assert.equal(repCmpTo.variants[0].pixelComparison.status, "UNVERIFIED_TIMEOUT");
+  assert.equal(repCmpTo.variants[0].stages.track.status, "passed");
+  assert.equal(repCmpTo.variants[0].stages.easing.status, "passed");
+  assert.equal(repCmpTo.variants[0].trajectoryComparison.passTrajectory, true);
+
+  // 4) Real easing subprocess timeout (1ms) -> writes complete structured JSON & MD without crashing!
+  const outEaseTo = join(root, "ver-ease-to");
+  const rEaseTo = runBun("hyperframes-export.ts", [
+    "verify", "--project", projDir, "--ref-frames", refFrames, "--ref-track", join(trkRef, "track.json"),
+    "--out", outEaseTo, "--hyperframes", stubFast, "--easing-timeout-ms", "1", "--compare-mode", "preview",
+  ]);
+  assert.equal(rEaseTo.status, 0, rEaseTo.stderr);
+  assert.ok(existsSync(join(outEaseTo, "verification-report.json")));
+  assert.ok(existsSync(join(outEaseTo, "verification-report.md")));
+  const repEaseTo = JSON.parse(readFileSync(join(outEaseTo, "verification-report.json"), "utf8"));
+  assert.equal(repEaseTo.isPreviewCompare, true);
+  assert.equal(repEaseTo.formalPixelAcceptanceEligible, false);
+  assert.equal(repEaseTo.variants[0].pixelComparison.isPreview, true);
+  assert.equal(repEaseTo.variants[0].pixelComparison.formalAcceptanceEligible, false);
+  assert.equal(repEaseTo.variants[0].stages.easing.status, "timeout");
+  assert.equal(repEaseTo.variants[0].trajectoryComparison.referenceMatchStatus, "UNVERIFIED_TIMEOUT");
+  const mdEaseTo = readFileSync(join(outEaseTo, "verification-report.md"), "utf8");
+  assert.match(mdEaseTo, /PREVIEW ONLY/);
+  assert.match(mdEaseTo, /`timeout`/);
 });

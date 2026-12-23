@@ -506,3 +506,137 @@ test("P2 preflight-failed report consistency: first failure writes failed/unveri
   // Verify unrelated user file was preserved intact
   assert.equal(readFileSync(userFile, "utf8"), "do-not-delete-this-user-file\n");
 });
+
+test("P4-B01 + P4-B02 real HyperFrames render closed-loop: non-first-shot progress-bar & scanner-sweep (maskReveal true/false)", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "reanimate p4-ui-hf "));
+  t.after(() => safeCleanup(root));
+
+  let py = null;
+  for (const [cmd, prefix] of process.platform === "win32"
+    ? [["python", []], ["py", ["-3"]], ["python3", []]]
+    : [["python3", []], ["python", []]]) {
+    const r = spawnSync(cmd, [...prefix, "-c", "import cv2, numpy"], { encoding: "utf8" });
+    if (!r.error && r.status === 0) { py = { cmd, prefix }; break; }
+  }
+  assert.ok(py, "OpenCV + numpy required for UI motion closed-loop test");
+
+  // 25fps, 75 frames (#0..#74): Shot 0 (#0..#49), Shot 1 (#50..#74, 2000ms..3000ms, duration 1000ms),
+  // Action strictly on #55..#70 (source 2200..2800ms -> local 200..800ms, duration 600ms)
+  const barVid = join(root, "nf_bar.avi");
+  const scanVid = join(root, "nf_scan_beam.avi");
+  const pyGen = `
+import cv2, numpy as np
+w1 = cv2.VideoWriter(r"${barVid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (400, 120))
+for i in range(75):
+    if i < 50:
+        img = np.full((120, 400, 3), (40, 165, 245), dtype=np.uint8)
+        cv2.circle(img, (80 + (i % 15) * 10, 60), 26, (255, 255, 255), -1)
+    else:
+        img = np.full((120, 400, 3), (36, 26, 20), dtype=np.uint8)
+        cv2.rectangle(img, (40, 44), (360, 76), (55, 45, 40), -1)
+        u = max(0.0, min(1.0, (i - 55) / 15.0))
+        xf = int(round(40 + 320 * u))
+        if xf > 40:
+            cv2.rectangle(img, (40, 46), (xf, 74), (65, 195, 250), -1)
+    w1.write(img)
+w1.release()
+
+w2 = cv2.VideoWriter(r"${scanVid}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (200, 240))
+for i in range(75):
+    if i < 50:
+        img = np.full((240, 200, 3), (30, 180, 240), dtype=np.uint8)
+        cv2.rectangle(img, (20, 20), (180, 220), (15, 110, 210), -1)
+    else:
+        img = np.full((240, 200, 3), (28, 24, 34), dtype=np.uint8)
+        u = max(0.0, min(1.0, (i - 55) / 15.0))
+        sy = int(round(20 + 200 * u))
+        cv2.rectangle(img, (0, max(0, sy - 4)), (200, min(239, sy + 4)), (255, 240, 120), -1)
+        cv2.line(img, (0, sy), (200, sy), (255, 255, 255), 2)
+    w2.write(img)
+w2.release()
+`;
+  const gen = spawnSync(py.cmd, [...py.prefix, "-c", pyGen], { encoding: "utf8" });
+  assert.equal(gen.status, 0, gen.stderr);
+
+  const cases = [
+    {
+      name: "bar",
+      vid: barVid,
+      analyzeArgs: ["--kind", "progress-bar", "--roi", "36,42,328,36", "--init-frame", "52"],
+      gtRef: {
+        schema: "reanimate.ui-motion.reference.v1",
+        source: "ground-truth-fixture",
+        kind: "progress-bar",
+        axis: "x",
+        axisSizePx: 400,
+        fps: 25,
+        expectedTurnCount: 0,
+        expectedSegments: [{ direction: "increasing", localStartMs: 200, localEndMs: 800, easingFamily: "linear" }],
+        samples: Array.from({ length: 25 }, (_, i) => ({
+          frame: i,
+          localTimeMs: i * 40,
+          frontPx: 40 + 320 * Math.max(0, Math.min(1, (i - 5) / 15)),
+        })),
+      },
+    },
+    {
+      name: "scan",
+      vid: scanVid,
+      analyzeArgs: ["--kind", "scanner-sweep", "--axis", "y", "--init-frame", "52"],
+      gtRef: {
+        schema: "reanimate.ui-motion.reference.v1",
+        source: "ground-truth-fixture",
+        kind: "scanner-sweep",
+        axis: "y",
+        axisSizePx: 240,
+        fps: 25,
+        maskReveal: false,
+        expectedTurnCount: 0,
+        expectedSegments: [{ direction: "increasing", localStartMs: 200, localEndMs: 800, easingFamily: "linear" }],
+        samples: Array.from({ length: 25 }, (_, i) => ({
+          frame: i,
+          localTimeMs: i * 40,
+          frontPx: 20 + 200 * Math.max(0, Math.min(1, (i - 5) / 15)),
+        })),
+      },
+    },
+  ];
+
+  for (const c of cases) {
+    const anDir = join(root, `an-${c.name}`);
+    const an = await runBunAsync("analyze-ui-motion.ts", ["--in", c.vid, "--out", anDir, ...c.analyzeArgs]);
+    assert.equal(an.status, 0, an.stderr);
+
+    const projDir = join(root, `proj-${c.name}`);
+    const g = await runBunAsync("hyperframes-export.ts", [
+      "generate", "--out", projDir, "--ui-motion", join(anDir, "ui-motion.json"),
+    ]);
+    assert.equal(g.status, 0, g.stderr);
+    const man = JSON.parse(readFileSync(join(projDir, "motion-manifest.json"), "utf8"));
+    assert.equal(man.timelineMode, "shot-local");
+    assert.equal(man.timebase.totalDurationMs, 1000);
+    assert.ok(Math.abs(man.segments[0].localStartMs - 200) <= 40);
+    assert.ok(Math.abs(man.segments[0].localEndMs - 800) <= 40);
+
+    const gtPath = join(root, `gt-${c.name}.json`);
+    writeFileSync(gtPath, JSON.stringify(c.gtRef), "utf8");
+
+    const verDir = join(root, `ver-${c.name}`);
+    const v = await runBunAsync("hyperframes-export.ts", [
+      "verify", "--project", projDir, "--out", verDir, "--ref-ui-ground-truth", gtPath, "--workers", "1",
+      ...hfArgs(),
+    ]);
+    assert.equal(v.status, 0, `UI verify ${c.name} failed: ${v.stderr}\n${v.stdout}`);
+    const rep = JSON.parse(readFileSync(join(verDir, "verification-report.json"), "utf8"));
+    const v0 = rep.variants[0];
+    assert.equal(v0.checkStatus, "passed");
+    assert.equal(v0.stages.render.status, "passed");
+    assert.equal(v0.stages.track.status, "passed");
+    assert.equal(v0.uiMotionComparison.verificationMode, "independent-reference-match");
+    assert.equal(v0.uiMotionComparison.passUiMotion, true, JSON.stringify(v0.uiMotionComparison.failReasons));
+    assert.ok(v0.uiMotionComparison.frontError.meanErrorAxisRatio <= 0.02);
+    if (c.name === "scan") {
+      assert.equal(v0.uiMotionComparison.segments.maskRevealRendered, false, "maskReveal=false must render beam-only");
+    }
+  }
+});
