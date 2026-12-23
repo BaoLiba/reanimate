@@ -1,3 +1,6 @@
 node_modules/
 .DS_Store
 .reanimate/
+__pycache__/
+*.pyc
+.hyperframes/

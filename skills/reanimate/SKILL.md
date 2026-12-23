@@ -90,6 +90,8 @@ Read `references/verify.md` for how to read the report, the pass criteria for ea
 
 Loop until every spec row passes. Each round: change the smallest thing the evidence points at, re-capture, re-compare. Expect 2 to 5 rounds. If after 5 rounds a row still fails, stop and report it with its numbers and the reason (missing font, a shader or model the user may not copy, a physics spring you approximated), do not quietly lower the threshold or drop the row.
 
+- **Local HyperFrames handoff (optional)**: once a motion is verified, export an editable HTML + GSAP timeline project (`index.html` + `motion-manifest.json`) with `bun <skill>/scripts/hyperframes-export.ts generate --out <dir> --video-track <video-track.json>` and verify locally offline (including a color-replaced variant separating pixel diff from trajectory diff) with `bun <skill>/scripts/hyperframes-export.ts verify --project <dir> --ref-frames ref/frames --out verify-hf --recolor-color "#2563eb" --recolor-bg "#f8fafc"`. Requires a local HyperFrames CLI installation; never uploads assets or calls paid APIs.
+
 ### 6. Report
 
 The final message must stand alone:

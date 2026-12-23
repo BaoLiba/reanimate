@@ -97,6 +97,27 @@ Write-Output $root
 | Canvas / GL 输出 | P0 通过 | 新增本地 `docs/fixtures/canvas-gl.html`（WebGL2 + Canvas 2D），`--clock virtual --gl` 实测产出 `gl/gl.json`、`gl/draws.json`、`gl/summary.md`、`gl/shaders/p1.vert`、`gl/shaders/p1.frag`、`gl/canvas2d-c2.txt`、`gl-track.json`；`uProgress` 通道拟合 `linear`（RMSE < 0.02），`gl.ts compare` 0 failing，目录边界隔离验证通过 |
 | 跨平台 CI 矩阵 | 已配置（Linux 实跑待 GitHub Actions 触发） | 已新增 `.github/workflows/reanimate-regression.yml`（`ubuntu-latest` + `windows-latest`，无 API 密钥，全本地夹具）；本机仅实测 Windows，Linux 结果待 CI 运行确认（复跑命令：`bash skills/reanimate/scripts/setup.sh && node --test skills/reanimate/scripts/regression.test.mjs skills/reanimate/scripts/browser.test.mjs`） |
 | OpenCV 视频运动跟踪（P1） | P1 通过 | 新增可选模块 `track-video.ts` + `track_video.py`（OpenCV `5.0.0` + `numpy 2.4.4`，缺省依赖清晰报错不破坏主流程）。实测 `motion.html` 圆点视频（25 fps，31 帧，`timestampSource=ffmpeg_pts`，丢帧 `0`）：位移测量 `240.01 px`（误差 `0.01 px` ≤ 5 px），垂直漂移 `0.00 px`，起点 `200.0 ms`（误差 `0 ms`），终点 `840.0 ms`（误差 `+40 ms` / 1 帧，符合 25 fps 量化与 60 Hz rAF 起点对齐），平均置信度 `0.9478`；`easing.ts --series` 拟合 `linear`（RMSE `0.0221`），`--track --compare-track` 对比 DOM `track.json` 平均绝对误差 `1.74 px`。遮挡测试确认中断帧标记 `unknown` 与 `null`（绝不填零），丢帧间隔检测验证通过（`node --test skills/reanimate/scripts/track-video.test.mjs` **2/2 通过**）。相机运动与多目标跟踪列为后续扩展 |
-| HyperFrames 本地输出（P2） | 待实施 | 待实施与实测 |
+| HyperFrames 本地输出（P2） | P2 通过 | 新增可选模块 `hyperframes-export.ts`（不改动原有 CLI，不增加 `package.json` 必选依赖），并在 `docs/fixtures/hyperframes-dot/` 提供可编辑 HTML + GSAP 3.14.2 样例工程与第三方许可证声明（HyperFrames Apache-2.0 / GSAP Standard License / Reanimate MIT）。基于本地 `hyperframes 0.10.36` 离线实测（零上传、零付费接口，`hyperframes check --no-craft --no-contrast` 0 error / 0 warning，320×180 @ 25 fps，31 帧）：① **原色版**（`#182536` / `#ffba59`）：固定 `--offset 0` 像素差异 `0.61%`（PASS）、原始时序误差 `start 0s / end -0.04s`（PASS），自动对齐 `offset -1` 像素差异 `0.41%`；OpenCV 轨迹复测位移 `240.00 px`（误差 `-0.01 px`）、起止 `200–800 ms`（误差 `0 ms / 0 ms`）、拟合 `linear`（RMSE `0`），轨迹 PASS。② **换色版**（`#f8fafc` / `#2563eb`）：像素差异 `99.74%`（按预期 FAIL；且像素自动对齐会漂移至 `offset 9`），而 OpenCV 轨迹复测位移仍为 `240.00 px`（误差 `-0.01 px`）、起止 `200–800 ms`（误差 `0 ms / 0 ms`）、`linear`（RMSE `0`），轨迹 PASS——完整验证像素差异与轨迹差异分离报告（`node --test skills/reanimate/scripts/hyperframes-export.test.mjs` **2/2 通过**） |
+
+### 复跑命令汇总（仓库根目录）
+
+```powershell
+# P0：Windows 幂等安装 + 纯函数/合成帧回归 + 真实浏览器/Canvas/GL 回归
+powershell -NoProfile -ExecutionPolicy Bypass -File .\skills\reanimate\scripts\setup.ps1
+node --test .\skills\reanimate\scripts\regression.test.mjs .\skills\reanimate\scripts\browser.test.mjs
+
+# P1：可选 OpenCV 单目标视频跟踪 + easing.ts 联调回归
+node --test .\skills\reanimate\scripts\track-video.test.mjs
+
+# P2：本地 HyperFrames 离线生成、渲染、像素/轨迹分离验证（含换色复测）
+node --test .\skills\reanimate\scripts\hyperframes-export.test.mjs
+```
+
+### 已知遗留项
+
+1. **Linux 真机复跑**：已配置 `.github/workflows/reanimate-regression.yml` 双平台（`ubuntu-latest` + `windows-latest`）CI 矩阵覆盖 P0/P1；本机仅实测 Windows 10，Linux 实跑结果待 CI 触发确认（P2 在 CI 中不强制安装 HyperFrames，保持本地可选模块定位）。
+2. **P1 扩展范围**：当前完成单目标、指定区域、置信度、真实时间戳、丢帧检测及中断标 `unknown`/`null`；**相机全局运动补偿**与**多目标跟踪**按方案留作后续独立里程碑测试。
+3. **HyperFrames 版本提示**：本机实测版本为 `0.10.36`（CLI 提示存在较新版本 `0.10.63`），当前优先沿用本机已安装版本完成离线验收。
+4. **Windows `bun.sh/install.ps1` 与 PowerShell 5.1**：官方 Bun 安装脚本在 PS 5.1 下调用 `.NET` 三参数 `ExtractToDirectory` 会报错，已通过解压安装至 `%USERPROFILE%\.bun\bin`；`setup.ps1` 已专门规避 PS 5.1 的原生命令双引号剥离与管道提前中断退出码问题。
 
 提交精简结论、可重复命令及自制样例。大体积帧目录、私有素材、浏览器缓存和本机绝对路径留在本地。若某阶段失败，记录最小复现、失败证据与下一步。
