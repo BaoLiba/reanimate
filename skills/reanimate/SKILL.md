@@ -38,8 +38,16 @@ Infer what you can from the request and the repo. Ask only when two readings lea
 `<skill>` below is the directory this SKILL.md lives in. Scripts need [Bun](https://bun.sh); the first run downloads Playwright's Chromium and a static ffmpeg (about 250 MB).
 
 ```bash
-bash <skill>/scripts/setup.sh      # installs playwright, ffmpeg, pixelmatch once; prints "ready"
+# macOS / Linux
+bash <skill>/scripts/setup.sh      # installs locked deps, checks Chromium and ffmpeg; prints "ready"
 ```
+
+```powershell
+# Windows (PowerShell 5.1+ / 7+)
+powershell -ExecutionPolicy Bypass -File <skill>\scripts\setup.ps1
+```
+
+Both setup scripts share `bun.lock` (`bun install --frozen-lockfile`) and are idempotent: re-running them skips healthy dependencies and only verifies `ffmpeg` and Chromium launch/close. On Windows, quote paths containing spaces or Chinese characters (`--url "C:\path with space\测试\motion.html"`).
 
 All scripts are run with `bun <skill>/scripts/<name>.ts --help`. They are deterministic and share one rule: capture the reference and the clone with the **same** viewport, selector crop, trigger, duration and fps, otherwise the comparison measures your setup instead of your work.
 
@@ -48,7 +56,7 @@ All scripts are run with `bun <skill>/scripts/<name>.ts --help`. They are determ
 Read `references/capture.md` for the recipe for your source type. In short:
 
 - **Website**: `capture.ts --url … --out ref --selector <section> --trigger load|scroll|hover|click|none --duration … --track "<moving elements>"`. You get `video.webm`, `frames/`, `inspect.json` (declared animations, keyframes, computed styles, fonts, detected libraries) and `track.json` (per animation frame position, size, opacity, transform of each tracked element). For CSS/WAAPI motion `inspect.json` often contains the exact durations, delays and easings: use them, it beats estimating.
-- **Video or gif**: `frames.ts --in file --out ref/frames --fps 10..30 --start … --end … --crop …`. Probe first with `--probe`, then view a few frames to find the crop of the widget you are cloning.
+- **Video or gif**: `frames.ts --in file --out ref/frames --fps 10..30 --start … --end … --crop …`. Probe first with `--probe`, then view a few frames to find the crop of the widget you are cloning. For single-target trajectory extraction from a video (optional Python + OpenCV), run `track-video.ts --in file --roi x,y,w,h --out ref/tracked --prop x`, which reads real frame timestamps, marks lost frames as `unknown`/`null` (never zero-filled), and writes `series-x.json` and `track.json` for `easing.ts`.
 - **Canvas, WebGL, WebGPU, 3D** (`inspect.json › canvases` shows one, or the page uses three.js, Pixi, Babylon, Spline…): add `--clock virtual --gl --assets` to the capture and read `gl/summary.md` (`gl.ts summary <out>`). You get the shader sources, every constant uniform, the scene graph, the render passes, the textures and models, and each animated uniform or object property as a channel in `gl-track.json`. The virtual clock makes every frame exact and every capture identical, random particles included. Read `references/webgl.md`.
 - **Lottie / Rive / prototype export**: the file is the spec; read it, do not re-derive it from pixels.
 
@@ -81,6 +89,8 @@ For canvas work, also run `gl.ts compare --ref ref --clone clone-N`, which check
 Read `references/verify.md` for how to read the report, the pass criteria for each fidelity level and the fixes that each kind of failure usually needs. Look at the compare sheets yourself, every round; the numbers tell you that something is off, the sheets tell you what.
 
 Loop until every spec row passes. Each round: change the smallest thing the evidence points at, re-capture, re-compare. Expect 2 to 5 rounds. If after 5 rounds a row still fails, stop and report it with its numbers and the reason (missing font, a shader or model the user may not copy, a physics spring you approximated), do not quietly lower the threshold or drop the row.
+
+- **Local HyperFrames handoff (optional)**: once a motion is verified, export an editable HTML + GSAP timeline project (`index.html` + `motion-manifest.json`) with `bun <skill>/scripts/hyperframes-export.ts generate --out <dir> --video-track <video-track.json>` and verify locally offline (including a color-replaced variant separating pixel diff from trajectory diff) with `bun <skill>/scripts/hyperframes-export.ts verify --project <dir> --ref-frames ref/frames --out verify-hf --recolor-color "#2563eb" --recolor-bg "#f8fafc"`. Requires a local HyperFrames CLI installation; never uploads assets or calls paid APIs.
 
 ### 6. Report
 

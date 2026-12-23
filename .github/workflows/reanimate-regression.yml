@@ -1,0 +1,59 @@
+name: Reanimate Cross-Platform Regression
+
+on:
+  pull_request:
+  push:
+    branches:
+      - feat/baoliba-motion-verification
+
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Idempotent setup (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bash skills/reanimate/scripts/setup.sh
+          bash skills/reanimate/scripts/setup.sh
+
+      - name: Idempotent setup (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File skills/reanimate/scripts/setup.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File skills/reanimate/scripts/setup.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run unit & synthetic PNG regression
+        run: node --test skills/reanimate/scripts/regression.test.mjs
+
+      - name: Run real browser & Canvas/GL regression
+        run: node --test skills/reanimate/scripts/browser.test.mjs
+
+      - name: Install optional OpenCV and run P1 video tracking regression
+        run: |
+          python -m pip install --quiet opencv-python-headless numpy
+          node --test skills/reanimate/scripts/track-video.test.mjs
+
+      - name: Verify no lockfile or whitespace regressions
+        run: |
+          git diff --check
+          git diff --exit-code -- skills/reanimate/scripts/bun.lock

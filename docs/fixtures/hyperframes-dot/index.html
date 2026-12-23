@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=320, height=180" />
+    <title>Reanimate · HyperFrames Motion Rebuild</title>
+    <!-- GSAP 3.14.2 (Standard "No Charge" License, Copyright GreenSock; served locally by HyperFrames) -->
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+    <style>
+      :root {
+        --bg-color: #182536;
+        --dot-color: #ffba59;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg-color);
+        overflow: hidden;
+      }
+      #root {
+        position: relative;
+        width: 320px;
+        height: 180px;
+        background: var(--bg-color);
+        overflow: hidden;
+      }
+      #dot {
+        position: absolute;
+        left: 20px;
+        top: 70px;
+        width: 40px;
+        height: 40px;
+        border-radius: 50%;
+        background: var(--dot-color);
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="main"
+      data-start="0"
+      data-width="320"
+      data-height="180"
+      data-fps="25"
+      data-duration="1.24"
+      data-composition-variables='[{"id":"bgColor","type":"string","label":"Background Color","default":"#182536"},{"id":"dotColor","type":"string","label":"Dot Color","default":"#ffba59"},{"id":"dx","type":"number","label":"Horizontal Travel (px)","default":240},{"id":"dy","type":"number","label":"Vertical Travel (px)","default":0},{"id":"startS","type":"number","label":"Start Delay (s)","default":0.2},{"id":"motionDurS","type":"number","label":"Motion Duration (s)","default":0.6}]'
+    >
+      <div id="dot" class="clip" data-start="0" data-duration="1.24"></div>
+    </div>
+    <script>
+      const defaults = {"bgColor":"#182536","dotColor":"#ffba59","dx":240,"dy":0,"startS":0.2,"motionDurS":0.6};
+      const runtimeVars = (window.__hyperframes && typeof window.__hyperframes.getVariables === "function")
+        ? Object.assign({}, defaults, window.__hyperframes.getVariables() || {})
+        : defaults;
+
+      document.documentElement.style.setProperty("--bg-color", runtimeVars.bgColor);
+      document.documentElement.style.setProperty("--dot-color", runtimeVars.dotColor);
+
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo(
+        "#dot",
+        { x: 0, y: 0 },
+        {
+          x: Number(runtimeVars.dx),
+          y: Number(runtimeVars.dy),
+          duration: Number(runtimeVars.motionDurS),
+          ease: "none",
+        },
+        Number(runtimeVars.startS)
+      );
+      window.__timelines["main"] = tl;
+    </script>
+  </body>
+</html>

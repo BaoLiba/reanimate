@@ -1,0 +1,74 @@
+{
+  "schema": "reanimate.hyperframes.manifest.v1",
+  "generatedAt": "2026-12-23T03:06:21.774Z",
+  "inputResolution": {
+    "width": 320,
+    "height": 180
+  },
+  "timebase": {
+    "fps": 25,
+    "totalDurationMs": 1240,
+    "expectedFrames": 31
+  },
+  "motion": {
+    "selector": "#dot",
+    "startMs": 200,
+    "endMs": 800,
+    "durationMs": 600,
+    "initial": {
+      "x": 20,
+      "y": 70,
+      "w": 40,
+      "h": 40
+    },
+    "displacement": {
+      "dx": 240,
+      "dy": 0
+    },
+    "easing": {
+      "measured": "linear",
+      "gsap": "none",
+      "rmse": null
+    }
+  },
+  "theme": {
+    "background": "#182536",
+    "dotColor": "#ffba59"
+  },
+  "provenance": {
+    "sourceNote": "docs/fixtures/motion.html verified via P0 capture + P1 OpenCV tracker (dx=240px, 200-800ms, linear)",
+    "overrides": [
+      "width",
+      "height",
+      "fps",
+      "duration-ms",
+      "start-ms",
+      "motion-duration-ms",
+      "x",
+      "y",
+      "size",
+      "size",
+      "dx",
+      "dy",
+      "ease"
+    ]
+  },
+  "licenses": [
+    {
+      "name": "reanimate",
+      "license": "MIT",
+      "note": "BaoLiba fork local animation analysis & export scripts"
+    },
+    {
+      "name": "hyperframes",
+      "license": "Apache-2.0",
+      "note": "Local HTML-to-video rendering CLI; renders offline without cloud uploads"
+    },
+    {
+      "name": "GSAP 3.14.2",
+      "license": "GreenSock Standard 'No Charge' License",
+      "url": "https://gsap.com/standard-license",
+      "note": "Vendored locally by HyperFrames CLI for deterministic timeline seeking"
+    }
+  ]
+}

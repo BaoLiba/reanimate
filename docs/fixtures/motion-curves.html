@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Reanimate · Parameterized motion curves fixture</title>
+<style>
+  body { margin: 0; background: #182536; }
+  #dot { position: absolute; top: 70px; left: 20px; width: 40px; height: 40px;
+         border-radius: 50%; background: #ffba59; }
+</style>
+<div id="dot"></div>
+<script>
+  const qs = new URLSearchParams(location.search);
+  const curve = qs.get("curve") || "linear";
+  const delay = Number(qs.get("delay") ?? 200);
+  const duration = Number(qs.get("duration") ?? 600);
+  const travel = Number(qs.get("travel") ?? 240);
+  const occlude = qs.get("occlude") === "1";
+
+  const easings = {
+    "linear": (u) => u,
+    "ease-in": (u) => u * u,
+    "ease-out": (u) => 1 - (1 - u) * (1 - u),
+    "ease-in-out": (u) => (u < 0.5 ? 2 * u * u : 1 - ((-2 * u + 2) ** 2) / 2),
+  };
+  const ease = easings[curve] || easings.linear;
+
+  const dot = document.querySelector("#dot");
+  let start;
+  function paint(now) {
+    start ??= now;
+    const elapsed = now - start;
+    const u = Math.max(0, Math.min(1, (elapsed - delay) / duration));
+    const p = ease(u);
+    dot.style.transform = "translateX(" + (travel * p) + "px)";
+    if (occlude) {
+      // Hide dot for 240 ms in the middle of motion (6 frames at 25 fps) to test tracking break handling.
+      const hidden = elapsed >= delay + 180 && elapsed <= delay + 420;
+      dot.style.visibility = hidden ? "hidden" : "visible";
+    }
+    if (elapsed <= delay + duration + 400) requestAnimationFrame(paint);
+  }
+  requestAnimationFrame(paint);
+</script>
+</html>

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Reanimate · Canvas + WebGL2 fixture</title>
+<style>
+  body { margin: 0; background: #101826; display: flex; flex-direction: column; gap: 0; }
+  canvas { display: block; }
+</style>
+<canvas id="gl-stage" width="320" height="120"></canvas>
+<canvas id="c2d-stage" width="320" height="60"></canvas>
+<script>
+  const delay = new URLSearchParams(location.search).get("late") === "1" ? 320 : 200;
+  const duration = 600;
+
+  // WebGL2 animated quad driven by uniform uProgress
+  const glCanvas = document.getElementById("gl-stage");
+  const gl = glCanvas.getContext("webgl2", { antialias: true, preserveDrawingBuffer: true });
+  const vsSrc = `
+    attribute vec2 aPos;
+    uniform float uProgress;
+    void main() {
+      float x = mix(-0.75, 0.75, uProgress) + aPos.x * 0.125;
+      float y = aPos.y * 0.35;
+      gl_Position = vec4(x, y, 0.0, 1.0);
+    }
+  `;
+  const fsSrc = `
+    precision mediump float;
+    uniform vec3 uColor;
+    void main() {
+      gl_FragColor = vec4(uColor, 1.0);
+    }
+  `;
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(prog);
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+  const locPos = gl.getAttribLocation(prog, "aPos");
+  const locProgress = gl.getUniformLocation(prog, "uProgress");
+  const locColor = gl.getUniformLocation(prog, "uColor");
+
+  // Canvas 2D synchronized dot
+  const c2 = document.getElementById("c2d-stage");
+  const ctx = c2.getContext("2d");
+
+  let start;
+  function paint(now) {
+    start ??= now;
+    const progress = Math.max(0, Math.min(1, (now - start - delay) / duration));
+
+    gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+    gl.clearColor(0.094, 0.145, 0.212, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(locPos);
+    gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform1f(locProgress, progress);
+    gl.uniform3f(locColor, 1.0, 0.729, 0.349);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    ctx.fillStyle = "#142030";
+    ctx.fillRect(0, 0, c2.width, c2.height);
+    ctx.fillStyle = "#38bdf8";
+    ctx.beginPath();
+    ctx.arc(40 + 240 * progress, 30, 14, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (progress < 1) requestAnimationFrame(paint);
+  }
+  requestAnimationFrame(paint);
+</script>
+</html>

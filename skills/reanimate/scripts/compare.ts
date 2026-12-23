@@ -130,7 +130,8 @@ function motionWindow(act: number[], floor = 0.002) {
 }
 
 // ---- alignment ----
-let offset = a.offset !== undefined ? num(a.offset, 0) : 0;
+let offset = a.offset === undefined ? 0 : Number(String(a.offset));
+if (!Number.isSafeInteger(offset)) throw new Error("--offset must be an integer");
 if (a.offset === undefined && !(a["auto-align"] === "false")) {
   const maxShift = num(a["max-shift"], 15);
   const probeN = Math.min(10, refImgs.length);
@@ -138,7 +139,13 @@ if (a.offset === undefined && !(a["auto-align"] === "false")) {
   for (let k = -maxShift; k <= maxShift; k++) {
     let sum = 0, n = 0;
     for (let i = 0; i < probeN; i++) { const j = i + k; if (j < 0 || j >= cloneImgs.length) continue; sum += mismatch(refImgs[i], cloneImgs[j]); n++; }
-    if (n >= Math.min(5, probeN) && sum / n < best) { best = sum / n; offset = k; }
+    if (n < Math.min(5, probeN)) continue;
+    const score = sum / n;
+    // Static or repeated frames can match at many offsets. Prefer the smallest shift.
+    if (score < best || (score === best && Math.abs(k) < Math.abs(offset))) {
+      best = score;
+      offset = k;
+    }
   }
 }
 
@@ -158,7 +165,13 @@ const compared = frames.filter((f) => f.mismatch !== null) as { i: number; t: nu
 const sharpMean = blurR ? compared.reduce((s, f) => s + (f.sharpMismatch ?? 0), 0) / Math.max(1, compared.length) : null;
 const mean = compared.reduce((s, f) => s + f.mismatch, 0) / Math.max(1, compared.length);
 const worst = [...compared].sort((x, y) => y.mismatch - x.mismatch).slice(0, 5);
-const refWin = motionWindow(refAct), cloneWin = motionWindow(cloneAct.slice(Math.max(0, offset)));
+const refWin = motionWindow(refAct);
+const raw = motionWindow(cloneAct);
+// cloneIndex = referenceIndex + offset. Keep the full clip for duration and
+// pre-roll changes. A static clip has no motion endpoints to translate.
+const cloneWin = raw.first < 0 ? raw : {
+  ...raw, first: raw.first - offset, last: raw.last - offset, peak: raw.peak - offset,
+};
 const timingError = {
   startS: +((cloneWin.first - refWin.first) / fps).toFixed(3),
   endS: +((cloneWin.last - refWin.last) / fps).toFixed(3),
@@ -166,7 +179,11 @@ const timingError = {
   durationS: +(cloneWin.durationS - refWin.durationS).toFixed(3),
 };
 const maxTimingErr = Math.max(Math.abs(timingError.startS), Math.abs(timingError.endS), Math.abs(timingError.durationS));
-const pass = { pixels: mean <= threshold, timing: maxTimingErr <= motionThreshold };
+if (!compared.length) setupWarnings.push("no overlapping frames at this offset");
+const pass = {
+  pixels: compared.length > 0 && mean <= threshold,
+  timing: compared.length > 0 && (refWin.first < 0) === (raw.first < 0) && maxTimingErr <= motionThreshold,
+};
 
 const report = {
   fps, size: [W, H], region, offset, threshold, motionThreshold, pixelThreshold, blur: blurR || undefined, sharpMeanMismatch: sharpMean === null ? undefined : +sharpMean.toFixed(4), setupWarnings,

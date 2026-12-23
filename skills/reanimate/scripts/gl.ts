@@ -54,6 +54,16 @@ function classify(ts: number[], vs: number[]): Pick<Channel, "min" | "max" | "fi
   return { ...base, firstChangeMs, lastChangeMs, kind: "there-and-back" };
 }
 
+// Browser traces are untrusted. Accept a single portable filename, including
+// worker prefixes like w1.p2, and reject Windows device names on every host.
+export function traceFilename(name: string): string {
+  if (!/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(name) || name.length > 240 ||
+      /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(name)) {
+    throw new Error("Invalid GL artifact filename");
+  }
+  return name;
+}
+
 // ---------- capture.ts → files ----------
 export function writeGlArtifacts(out: string, d: any, t0: number, rate: number) {
   const dir = join(out, "gl");
@@ -69,20 +79,20 @@ export function writeGlArtifacts(out: string, d: any, t0: number, rate: number) 
   for (const p of d.programs) {
     const base = progKey.get(p.id)!.replace(":", "-");
     p.files = {};
-    if (p.vs) { writeFileSync(join(shaderDir, base + ".vert"), p.vs); p.files.vs = `gl/shaders/${base}.vert`; }
-    if (p.fs) { writeFileSync(join(shaderDir, base + ".frag"), p.fs); p.files.fs = `gl/shaders/${base}.frag`; }
+    if (p.vs) { writeFileSync(join(shaderDir, traceFilename(base + ".vert")), p.vs); p.files.vs = `gl/shaders/${base}.vert`; }
+    if (p.fs) { writeFileSync(join(shaderDir, traceFilename(base + ".frag")), p.fs); p.files.fs = `gl/shaders/${base}.frag`; }
     delete p.vs; delete p.fs;
   }
   for (const m of d.gpu?.modules ?? []) {
     if (!m.code) continue;
-    const f = `${m.id}${m.label ? "-" + slug(m.label) : ""}.wgsl`;
+    const f = traceFilename(`${m.id}${m.label ? "-" + slug(m.label) : ""}.wgsl`);
     writeFileSync(join(shaderDir, f), m.code);
     m.file = `gl/shaders/${f}`;
     delete m.code;
   }
   // buffer dumps and canvas textures
   for (const [id, dump] of Object.entries<any>(d.dumps ?? {})) {
-    const f = `${id}.${dump.type.replace(/Array$/, "")}.bin`;
+    const f = traceFilename(`${id}.${dump.type.replace(/Array$/, "")}.bin`);
     writeFileSync(join(ensureDir(join(dir, "buffers")), f), Buffer.from(dump.base64, "base64"));
     const b = d.buffers.find((x: any) => x.id === id);
     if (b) b.file = `gl/buffers/${f}`;
@@ -91,13 +101,13 @@ export function writeGlArtifacts(out: string, d: any, t0: number, rate: number) 
   for (const tx of d.textures) {
     const url: string | undefined = tx.src?.dataUrl;
     if (!url) continue;
-    writeFileSync(join(ensureDir(join(dir, "textures")), `${tx.id}.png`), Buffer.from(url.split(",")[1], "base64"));
+    writeFileSync(join(ensureDir(join(dir, "textures")), traceFilename(`${tx.id}.png`)), Buffer.from(url.split(",")[1], "base64"));
     tx.src.file = `gl/textures/${tx.id}.png`;
     delete tx.src.dataUrl;
   }
   // three.js scenes in three's own JSON format (ObjectLoader.parse() loads them back)
   if (d.three) for (const s of d.three.scenes) {
-    if (s._json) { writeFileSync(join(ensureDir(join(out, "three")), `scene-${s.index}.json`), s._json); s.file = `three/scene-${s.index}.json`; delete s._json; }
+    if (s._json) { writeFileSync(join(ensureDir(join(out, "three")), traceFilename(`scene-${s.index}.json`)), s._json); s.file = `three/scene-${s.index}.json`; delete s._json; }
   }
 
   // ---------- channels ----------
@@ -207,9 +217,9 @@ export function writeGlArtifacts(out: string, d: any, t0: number, rate: number) 
   const avgDraws = drawCounts.length ? +(drawCounts.reduce((s, n) => s + n, 0) / drawCounts.length).toFixed(1) : 0;
   writeJson(join(dir, "draws.json"), { note: "per frame: every draw call (p program, m primitive, n vertices, i instances, fb target framebuffer, tx bound textures by unit, st state), clears, three.js render calls", frames: frames.map((f) => ({ t: t(f.t), draws: f.d, more: f.more || undefined, clears: f.cl?.length ? f.cl : undefined, three: f.tr, canvas2d: f.c2 ? Object.fromEntries(Object.entries<any>(f.c2).map(([k, v]) => [k, { n: v.n, calls: v.calls }])) : undefined })) });
   // canvas 2D call logs from sampled frames
-  const logs: Record<string, string[]> = {};
+  const logs: Record<string, string[]> = Object.create(null);
   for (const f of frames) for (const [cid, v] of Object.entries<any>(f.c2 ?? {})) if (v.log) (logs[cid] = logs[cid] ?? []).push(`--- frame t=${t(f.t)}ms (${v.n} calls)`, ...v.log);
-  for (const [cid, lines] of Object.entries(logs)) writeFileSync(join(dir, `canvas2d-${cid}.txt`), lines.join("\n") + "\n");
+  for (const [cid, lines] of Object.entries(logs)) writeFileSync(join(dir, traceFilename(`canvas2d-${cid}.txt`)), lines.join("\n") + "\n");
 
   // ---------- gl.json ----------
   const animatedBy = new Map<string, string[]>();

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Reanimate · 600 ms motion fixture</title>
+<style>
+  body { margin: 0; background: #182536; }
+  #dot { position: absolute; top: 70px; left: 20px; width: 40px; height: 40px;
+         border-radius: 50%; background: #ffba59; }
+</style>
+<div id="dot"></div>
+<script>
+  const dot = document.querySelector("#dot");
+  const delay = new URLSearchParams(location.search).get("late") === "1" ? 320 : 200;
+  let start;
+  function paint(now) {
+    start ??= now;
+    const progress = Math.max(0, Math.min(1, (now - start - delay) / 600));
+    dot.style.transform = "translateX(" + 240 * progress + "px)";
+    if (progress < 1) requestAnimationFrame(paint);
+  }
+  requestAnimationFrame(paint);
+</script>
+</html>

@@ -3,10 +3,11 @@
 //   filmstrip: one directory of frames → sheet-NN.png with the timestamp under each frame
 //   compare:   reference frames vs clone frames (and diffs from compare.ts) side by side, one row per frame
 // Rendered with Chromium (HTML + screenshot), so labels work without ffmpeg drawtext.
+import { comparisonRows } from "./sheet-range.ts";
 import { chromium } from "playwright";
 import { join, basename } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
-import { abs, ensureDir, listFrames, num, pad, parseArgs, readJson, usage } from "./lib.ts";
+import { abs, ensureDir, formatBrowserLaunchError, listFrames, num, pad, parseArgs, readJson, usage } from "./lib.ts";
 
 const HELP = `
 sheet.ts — labelled contact sheets.
@@ -17,7 +18,7 @@ sheet.ts — labelled contact sheets.
   --fps        used for the time labels (default: fps from frames.json next to the frames, else 25)
   --every K    show every K-th frame (default 1)
   --from/--to  frame index range (0-based, inclusive)
-  --offset K   compare: clone frame = ref frame + K (take it from compare.ts report.json alignment)
+  --offset K   compare: clone frame = ref frame + K (defaults to report.json next to --diff, else 0)
 
 Writes <out>/sheet-01.png, sheet-02.png … and prints their paths. Read them with the image viewer.
 `;
@@ -54,6 +55,7 @@ if (mode === "filmstrip") {
   let frames = listFrames(dir).map((p, i) => ({ p, i }));
   const from = num(a.from, 0), to = num(a.to, frames.length - 1);
   frames = frames.filter((f) => f.i >= from && f.i <= to && (f.i - from) % every === 0);
+  if (!frames.length) throw new Error("no frames selected for filmstrip");
   for (let s = 0; s * per < frames.length; s++) {
     const chunk = frames.slice(s * per, (s + 1) * per);
     const cells = chunk.map((f) => `<div class="cell"><img src="${fileUrl(f.p)}" style="width:${width}px"><div class="cap">${label(f.i, fps)}</div></div>`).join("");
@@ -63,16 +65,22 @@ if (mode === "filmstrip") {
   if (!a.ref || !a.clone) usage(HELP);
   const refDir = abs(String(a.ref)), cloneDir = abs(String(a.clone));
   const diffDir = a.diff ? abs(String(a.diff)) : undefined;
-  const fps = num(a.fps, fpsOf(refDir, 25));
-  const every = num(a.every, 1), per = num(a["per-sheet"], 8), width = num(a.width, 420), offset = num(a.offset, 0);
+  const every = num(a.every, 1), per = num(a["per-sheet"], 8), width = num(a.width, 420);
   const ref = listFrames(refDir), clone = listFrames(cloneDir);
-  const hasDiffs = !!diffDir && listFrames(diffDir).length > 0;
+  let hasDiffs = !!diffDir && listFrames(diffDir).length > 0;
   let report: any = null;
   if (diffDir && existsSync(join(diffDir, "..", "report.json"))) report = readJson(join(diffDir, "..", "report.json"));
-  const n = Math.min(ref.length, clone.length - Math.max(0, offset));
-  const idx: number[] = [];
-  const from = num(a.from, Math.max(0, -offset)), to = num(a.to, n - 1);
-  for (let i = from; i <= to && i < n; i += every) idx.push(i);
+  const fps = num(a.fps, report?.fps ?? fpsOf(refDir, 25));
+  const { idx, offset } = comparisonRows(ref.length, clone.length, report?.offset, a.offset,
+    num(a.from, 0), num(a.to, ref.length - 1), every);
+  if (!idx.length) throw new Error("no overlapping frames selected for compare sheet");
+  if (per <= 0 || !Number.isInteger(per)) throw new Error("--per-sheet must be a positive integer");
+  // An explicit override may invalidate the existing diff images and scores.
+  if (report && offset !== report.offset) {
+    console.warn("offset differs from report.json; omitting stale diffs and scores");
+    report = null;
+    hasDiffs = false;
+  }
   const ncol = hasDiffs ? 3 : 2;
   for (let s = 0; s * per < idx.length; s++) {
     const chunk = idx.slice(s * per, (s + 1) * per);
@@ -88,11 +96,21 @@ if (mode === "filmstrip") {
   }
 } else usage(HELP);
 
-const browser = await chromium.launch();
+let browser;
+try {
+  browser = await chromium.launch();
+} catch (err) {
+  throw formatBrowserLaunchError(err);
+}
 const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
 const paths: string[] = [];
 for (const s of sheets) {
   await page.setContent(s.html, { waitUntil: "load" });
+  await page.evaluate(async () => {
+    await Promise.all(Array.from(document.images, img => img.decode()));
+    await document.fonts.ready;
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
   const p = join(out, s.name);
   await page.screenshot({ path: p, fullPage: true });
   paths.push(p);
