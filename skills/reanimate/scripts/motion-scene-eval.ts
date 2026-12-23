@@ -311,6 +311,17 @@ export function evaluateMotionSceneAgainstTruth(
     [width * 0.5, height * 0.5],
   ];
 
+  // Detect whether the truth camera actually moves (so static identity camera keeps layer ambiguity valid)
+  let truthCamMaxDispPx = 0;
+  for (const f of truthFrames) {
+    if (!Array.isArray(f.camera) || f.camera.length !== 6) continue;
+    for (const [px, py] of probes) {
+      const [tx, ty] = applyMatrix2x3(f.camera, px, py);
+      truthCamMaxDispPx = Math.max(truthCamMaxDispPx, Math.hypot(tx - px, ty - py));
+    }
+  }
+  const truthCameraIsMoving = truthCamMaxDispPx >= 4.0;
+
   let camValidFrames = 0;
   let camNonNullOnBlank = 0;
   const probeErrors: number[] = [];
@@ -647,9 +658,9 @@ export function evaluateMotionSceneAgainstTruth(
       };
     }
 
-    // Camera local/screen space target check
+    // Camera local/screen space target check (enforced when camera actually moves; static camera may stay "ambiguous")
     let spaceEval: any = null;
-    if (th.requireCameraCheck && truthHasCamera) {
+    if (th.requireCameraCheck && truthHasCamera && truthCameraIsMoving) {
       const sFails: string[] = [];
       if (truthSpace === "world") {
         const lMean = mean(localCenterErrs);

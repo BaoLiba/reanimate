@@ -62,6 +62,7 @@ from motion_camera import (  # type: ignore
     invert_camera_pose,
     render_camera_side_by_side,
 )
+from motion_multitrack import track_multiple_targets_single_pass  # type: ignore
 
 MOTION_SCENE_SCHEMA = "reanimate.motion-scene.v1"
 
@@ -549,18 +550,19 @@ def main() -> int:
             )
         )
 
-    # Track each target (P4-6 will upgrade multi-target to unified 1-to-1 associated single-pass decoding)
-    raw_obs_by_id: dict[str, list[dict[str, Any]]] = {}
+    # P4-6: Unified single-pass multi-target tracking with 1-to-1 association & occlusion recovery
+    raw_obs_by_id = track_multiple_targets_single_pass(
+        video_path=video_path,
+        models=models,
+        shots=shots,
+        timestamps_ms=timestamps_ms,
+        width=width,
+        height=height,
+        min_confidence=args.min_confidence,
+    )
     target_boxes_by_frame: dict[int, list[tuple[float, float, float, float]]] = {}
     for model in models:
-        obs_list = _track_single_target_pass(
-            video_path=video_path,
-            model=model,
-            shots=shots,
-            timestamps_ms=timestamps_ms,
-            min_confidence=args.min_confidence,
-        )
-        raw_obs_by_id[model.id] = obs_list
+        obs_list = raw_obs_by_id[model.id]
         # Record per-frame bounding boxes for camera foreground exclusion mask
         for o in obs_list:
             if o["status"] == "tracked" and o["screen"] is not None:
