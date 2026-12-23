@@ -9,6 +9,7 @@ import { comparisonRows } from "./sheet-range.ts";
 import { traceFilename } from "./gl.ts";
 import { toPageUrl, formatBrowserLaunchError } from "./lib.ts";
 import { evaluateTrajectoryAgainstReference, fitMotionCurveFromPoints } from "./trajectory-eval.ts";
+import { checkStatusToPassed, formatCheckStatusLabel } from "./hyperframes-export.ts";
 // Run with Node 22.18+ after installing the script dependencies.
 
 function compare(t, startA, startB, args = []) {
@@ -176,4 +177,153 @@ test("P2 joint fitter automatically recovers linear, ease-in, ease-out, ease-in-
     assert.ok(Math.abs(fit.durationMs - 600) <= 15, `${label}: durationMs ${fit.durationMs}`);
     assert.ok(fit.rmse < 0.01, `${label}: rmse ${fit.rmse}`);
   }
+});
+
+// ---- P0-B03: Complete timebase coverage regression suite (8 required scenarios + insufficient data guard) ----
+
+test("P0-B03 case 1: complete 31-frame 25fps linear track passes with 100% ref/clone/overlap coverage", () => {
+  const ref = synthTrack((u) => u, 200, 600, 240, 25, 1200);
+  const clone = synthTrack((u) => u, 200, 600, 240, 25, 1200);
+  const cmp = evaluateTrajectoryAgainstReference(clone, ref, {}, {
+    ref: { fps: 25, durationMs: 1200, frameCount: 31, startMs: 0 },
+    clone: { fps: 25, durationMs: 1200, frameCount: 31, startMs: 0 },
+  });
+  assert.equal(cmp.verificationStatus, "verified_pass");
+  assert.equal(cmp.passReferenceMatch, true);
+  assert.equal(cmp.expectedFrames, 31);
+  assert.equal(cmp.coverage.reference.coverage, 1);
+  assert.equal(cmp.coverage.clone.coverage, 1);
+  assert.equal(cmp.coverage.effectiveOverlapCoverage, 1);
+  assert.equal(cmp.timebase.refTimebaseSource, "metadata_fps");
+  assert.equal(cmp.timebase.cloneTimebaseSource, "metadata_fps");
+});
+
+test("P0-B03 case 2: clone with middle 6 frames as explicit null (frames 10-15) MUST FAIL and classify as explicit_null", () => {
+  const ref = synthTrack((u) => u, 200, 600, 240, 25, 1200);
+  const clone = synthTrack((u) => u, 200, 600, 240, 25, 1200, new Set([10, 11, 12, 13, 14, 15]));
+  const cmp = evaluateTrajectoryAgainstReference(clone, ref);
+  assert.equal(cmp.verificationStatus, "verified_fail");
+  assert.equal(cmp.passCoverage, false);
+  assert.equal(cmp.passReferenceMatch, false);
+  assert.equal(cmp.coverage.reference.coverage, 1);
+  assert.equal(cmp.coverage.clone.explicitNullFrames, 6);
+  assert.equal(cmp.coverage.clone.missingGapFrames, 0);
+  assert.ok(Math.abs(cmp.coverage.clone.coverage - 25 / 31) < 0.001);
+  assert.ok(Math.abs(cmp.coverage.effectiveOverlapCoverage - 25 / 31) < 0.001);
+});
+
+test("P0-B03 case 3 (counterexample 1): clone with middle 6 frames (10-15) DELETED MUST FAIL and never bridge gap", () => {
+  const ref = synthTrack((u) => u, 200, 600, 240, 25, 1200);
+  const cloneDeleted = synthTrack((u) => u, 200, 600, 240, 25, 1200).filter((_, i) => i < 10 || i > 15);
+  assert.equal(cloneDeleted.length, 25);
+  const cmp = evaluateTrajectoryAgainstReference(cloneDeleted, ref);
+  assert.equal(cmp.verificationStatus, "verified_fail");
+  assert.equal(cmp.passCoverage, false);
+  assert.equal(cmp.passReferenceMatch, false);
+  assert.equal(cmp.expectedFrames, 31);
+  assert.equal(cmp.coverage.clone.missingGapFrames, 6);
+  assert.equal(cmp.coverage.clone.explicitNullFrames, 0);
+  assert.ok(Math.abs(cmp.coverage.clone.coverage - 25 / 31) < 0.001);
+  assert.ok(Math.abs(cmp.coverage.effectiveOverlapCoverage - 25 / 31) < 0.001);
+});
+
+test("P0-B03 case 4 (counterexample 2): clone truncated to first 21 frames (0-800ms) MUST FAIL as tail truncation", () => {
+  const ref = synthTrack((u) => u, 200, 600, 240, 25, 1200);
+  const cloneTruncated = synthTrack((u) => u, 200, 600, 240, 25, 1200).slice(0, 21);
+  assert.equal(cloneTruncated.length, 21);
+  const cmp = evaluateTrajectoryAgainstReference(cloneTruncated, ref);
+  assert.equal(cmp.verificationStatus, "verified_fail");
+  assert.equal(cmp.passCoverage, false);
+  assert.equal(cmp.passReferenceMatch, false);
+  assert.equal(cmp.expectedFrames, 31);
+  assert.equal(cmp.coverage.reference.coverage, 1);
+  assert.equal(cmp.coverage.clone.truncatedTailFrames, 10);
+  assert.ok(Math.abs(cmp.coverage.clone.coverage - 21 / 31) < 0.001);
+  assert.ok(Math.abs(cmp.coverage.effectiveOverlapCoverage - 21 / 31) < 0.001);
+});
+
+test("P0-B03 case 5 (counterexample 3): reference with middle 6 frames (10-15) DELETED MUST FAIL", () => {
+  const refDeleted = synthTrack((u) => u, 200, 600, 240, 25, 1200).filter((_, i) => i < 10 || i > 15);
+  const clone = synthTrack((u) => u, 200, 600, 240, 25, 1200);
+  const cmp = evaluateTrajectoryAgainstReference(clone, refDeleted);
+  assert.equal(cmp.verificationStatus, "verified_fail");
+  assert.equal(cmp.passCoverage, false);
+  assert.equal(cmp.passReferenceMatch, false);
+  assert.equal(cmp.expectedFrames, 31);
+  assert.equal(cmp.coverage.reference.missingGapFrames, 6);
+  assert.ok(Math.abs(cmp.coverage.reference.coverage - 25 / 31) < 0.001);
+  assert.equal(cmp.coverage.clone.coverage, 1);
+  assert.ok(Math.abs(cmp.coverage.effectiveOverlapCoverage - 25 / 31) < 0.001);
+});
+
+test("P0-B03 case 6: BOTH reference and clone missing the same middle frames (10-15) MUST FAIL", () => {
+  const refDeleted = synthTrack((u) => u, 200, 600, 240, 25, 1200).filter((_, i) => i < 10 || i > 15);
+  const cloneDeleted = synthTrack((u) => u, 200, 600, 240, 25, 1200).filter((_, i) => i < 10 || i > 15);
+  const cmp = evaluateTrajectoryAgainstReference(cloneDeleted, refDeleted);
+  assert.equal(cmp.verificationStatus, "verified_fail");
+  assert.equal(cmp.passCoverage, false);
+  assert.equal(cmp.passReferenceMatch, false);
+  assert.equal(cmp.expectedFrames, 31);
+  assert.equal(cmp.coverage.reference.missingGapFrames, 6);
+  assert.equal(cmp.coverage.clone.missingGapFrames, 6);
+  assert.ok(Math.abs(cmp.coverage.effectiveOverlapCoverage - 25 / 31) < 0.001);
+  assert.equal(cmp.timebase.refTimebaseSource, "inferred_median_dt");
+  assert.equal(cmp.timebase.cloneTimebaseSource, "inferred_median_dt");
+});
+
+test("P0-B03 case 7: normal cross-framerate 25fps reference vs 30fps clone PASSES cleanly", () => {
+  const ref25 = synthTrack((u) => u, 200, 600, 240, 25, 1200);
+  const clone30 = synthTrack((u) => u, 200, 600, 240, 30, 1200);
+  const cmp = evaluateTrajectoryAgainstReference(clone30, ref25, {}, {
+    ref: { fps: 25, durationMs: 1200, frameCount: 31, startMs: 0 },
+    clone: { fps: 30, durationMs: 1200, frameCount: 37, startMs: 0 },
+  });
+  assert.equal(cmp.verificationStatus, "verified_pass");
+  assert.equal(cmp.passCoverage, true);
+  assert.equal(cmp.passReferenceMatch, true);
+  assert.equal(cmp.timebase.crossFramerate, true);
+  assert.equal(cmp.coverage.reference.coverage, 1);
+  assert.equal(cmp.coverage.clone.coverage, 1);
+  assert.equal(cmp.coverage.effectiveOverlapCoverage, 1);
+  assert.ok(cmp.x.meanAbsDiffPx < 0.5, `expected near-zero error, got ${cmp.x.meanAbsDiffPx}`);
+});
+
+test("P0-B03 case 8: legitimate variable frame rate (VFR) input preserves timestamps and PASSES without false drop flags", () => {
+  const ref25 = synthTrack((u) => u, 200, 600, 240, 25, 1200);
+  // Build a legitimate VFR clone with smooth varying intervals (28ms..55ms, median ~40ms, covering 0..1200ms)
+  const vfrSteps = [30, 48, 34, 52, 36, 46, 32, 54, 38, 44, 30, 50, 35, 49, 33, 53, 37, 45, 31, 51, 36, 47, 34, 52, 38, 43, 32, 50, 40, 30];
+  const vfrPts = [];
+  let t = 0;
+  for (let i = 0; i <= vfrSteps.length; i++) {
+    const u = Math.max(0, Math.min(1, (t - 200) / 600));
+    vfrPts.push({ t, x: +(20 + 240 * u).toFixed(3), y: 70 });
+    if (i < vfrSteps.length) t = Math.min(1200, t + vfrSteps[i]);
+  }
+  const cmp = evaluateTrajectoryAgainstReference(vfrPts, ref25, {}, {
+    ref: { fps: 25, durationMs: 1200, frameCount: 31, startMs: 0 },
+    clone: { durationMs: 1200, startMs: 0, variableFrameRate: true },
+  });
+  assert.equal(cmp.verificationStatus, "verified_pass");
+  assert.equal(cmp.passCoverage, true);
+  assert.equal(cmp.passReferenceMatch, true);
+  assert.equal(cmp.coverage.clone.missingGapFrames, 0);
+  assert.equal(cmp.coverage.effectiveOverlapCoverage, 1);
+  assert.ok(cmp.x.meanAbsDiffPx < 1.0, `expected low VFR interpolation error, got ${cmp.x.meanAbsDiffPx}`);
+});
+
+test("P0-B03 guard: insufficient trajectory data returns unverified and NEVER reports 100% match", () => {
+  const cmp = evaluateTrajectoryAgainstReference([{ t: 0, x: 20, y: 70 }], [{ t: 0, x: 20, y: 70 }]);
+  assert.equal(cmp.verificationStatus, "unverified");
+  assert.equal(cmp.passCoverage, false);
+  assert.equal(cmp.passReferenceMatch, false);
+  assert.ok(cmp.failReasons.some((r) => /insufficient trajectory data/i.test(r)));
+});
+
+test("P0-B04 unit: checkStatus explicitly distinguishes passed, failed, and skipped (never reports skipped as true)", () => {
+  assert.equal(checkStatusToPassed("passed"), true);
+  assert.equal(checkStatusToPassed("failed"), false);
+  assert.equal(checkStatusToPassed("skipped"), null);
+  assert.equal(formatCheckStatusLabel("passed"), "PASSED");
+  assert.equal(formatCheckStatusLabel("failed"), "FAILED");
+  assert.equal(formatCheckStatusLabel("skipped"), "SKIPPED");
 });

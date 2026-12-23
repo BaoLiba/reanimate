@@ -1,4 +1,4 @@
-// Pure trajectory fitting and reference-trajectory comparison engine (P0-B02 & P2 automatic closed-loop).
+// Pure trajectory fitting and reference-trajectory comparison engine (P0-B02, P0-B03 & P2 automatic closed-loop).
 // Zero external dependencies; safe to import from Bun or Node 22+.
 
 export type EasingFamily = "static" | "linear" | "ease-in" | "ease-out" | "ease-in-out" | "spring-back";
@@ -51,6 +51,15 @@ export interface TrackPoint {
   t: number;
   x: number | null;
   y: number | null;
+}
+
+export interface TrackTimebaseMeta {
+  fps?: number;
+  durationMs?: number;
+  frameCount?: number;
+  startMs?: number;
+  endMs?: number;
+  variableFrameRate?: boolean;
 }
 
 export function extractTrackPoints(trackJson: any, selector?: string): TrackPoint[] {
@@ -232,6 +241,8 @@ export interface TrajectoryThresholds {
   staticMeanAbsPx: number;
   staticMaxAbsPx: number;
   requireEasingFamilyMatch: boolean;
+  gapMultiplier: number;
+  vfrGapMultiplier: number;
 }
 
 export const DEFAULT_TRAJECTORY_THRESHOLDS: TrajectoryThresholds = {
@@ -243,6 +254,8 @@ export const DEFAULT_TRAJECTORY_THRESHOLDS: TrajectoryThresholds = {
   staticMeanAbsPx: 2,
   staticMaxAbsPx: 4,
   requireEasingFamilyMatch: true,
+  gapMultiplier: 1.75,
+  vfrGapMultiplier: 2.25,
 };
 
 export interface AxisMetrics {
@@ -262,9 +275,47 @@ export interface AxisMetrics {
   pass: boolean;
 }
 
+export type TimebaseSource =
+  | "metadata_fps"
+  | "metadata_duration_framecount"
+  | "inferred_median_dt"
+  | "insufficient_data";
+
+export interface TrackCoverageBreakdown {
+  expectedFrames: number;
+  validFrames: number;
+  explicitNullFrames: number;
+  missingGapFrames: number;
+  truncatedHeadFrames: number;
+  truncatedTailFrames: number;
+  coverage: number;
+  samplingDtMs: number;
+  gapThresholdMs: number;
+  timebaseSource: TimebaseSource;
+}
+
 export interface ReferenceTrajectoryComparison {
   alignedBy: "timestamp_ms_offset_0";
+  verificationStatus: "verified_pass" | "verified_fail" | "unverified";
   thresholds: TrajectoryThresholds;
+  timebase: {
+    windowStartMs: number;
+    windowEndMs: number;
+    evalStepMs: number;
+    expectedGridFrames: number;
+    refTimebaseSource: TimebaseSource;
+    cloneTimebaseSource: TimebaseSource;
+    crossFramerate: boolean;
+  };
+  coverage: {
+    reference: TrackCoverageBreakdown;
+    clone: TrackCoverageBreakdown;
+    effectiveOverlapFrames: number;
+    effectiveOverlapCoverage: number;
+    minRequiredCoverage: number;
+    passCoverage: boolean;
+  };
+  // Backward-compatible summary fields (based on complete expected timebase grid, never omitted samples)
   expectedFrames: number;
   matchedFrames: number;
   missingCloneFrames: number;
@@ -283,34 +334,152 @@ export interface ReferenceTrajectoryComparison {
   failReasons: string[];
 }
 
-function interpolateRefAt(refPoints: TrackPoint[], t: number): { x: number; y: number } | null {
-  if (!refPoints.length) return null;
-  // Exact match check (within 0.5 ms)
-  for (let i = 0; i < refPoints.length; i++) {
-    if (Math.abs(refPoints[i].t - t) <= 0.5) {
-      const p = refPoints[i];
-      return p.x !== null && p.y !== null ? { x: p.x, y: p.y } : null;
-    }
+type SampleStatus =
+  | { status: "valid"; x: number; y: number }
+  | { status: "explicit_null" }
+  | { status: "missing_gap" }
+  | { status: "truncated_head" }
+  | { status: "truncated_tail" };
+
+interface ResolvedTrackTimebase {
+  dtMs: number;
+  gapThresholdMs: number;
+  startMs: number;
+  endMs: number;
+  source: TimebaseSource;
+}
+
+function median(values: number[]): number {
+  const s = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 === 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+function resolveTrackTimebase(
+  sortedPts: TrackPoint[],
+  meta: TrackTimebaseMeta | undefined,
+  th: TrajectoryThresholds
+): ResolvedTrackTimebase {
+  const deltas: number[] = [];
+  for (let i = 1; i < sortedPts.length; i++) {
+    const d = sortedPts[i].t - sortedPts[i - 1].t;
+    if (d > 0.5) deltas.push(d);
   }
-  // Find bracketing samples [lo, hi] without bridging across unknown/null gaps
+
+  let dtMs = 0;
+  let source: TimebaseSource = "insufficient_data";
+  if (meta?.fps && Number.isFinite(meta.fps) && meta.fps > 0) {
+    dtMs = 1000 / meta.fps;
+    source = "metadata_fps";
+  } else if (meta?.frameCount && meta.frameCount > 1 && meta?.durationMs && meta.durationMs > 0) {
+    dtMs = meta.durationMs / (meta.frameCount - 1);
+    source = "metadata_duration_framecount";
+  } else if (deltas.length > 0) {
+    dtMs = median(deltas);
+    source = "inferred_median_dt";
+  }
+
+  const startMs =
+    meta?.startMs !== undefined && Number.isFinite(meta.startMs)
+      ? meta.startMs
+      : sortedPts.length
+        ? sortedPts[0].t
+        : 0;
+
+  let endMs = sortedPts.length ? sortedPts[sortedPts.length - 1].t : startMs;
+  if (meta?.endMs !== undefined && Number.isFinite(meta.endMs)) {
+    endMs = Math.max(endMs, meta.endMs);
+  } else if (meta?.durationMs !== undefined && Number.isFinite(meta.durationMs) && meta.durationMs > 0) {
+    endMs = Math.max(endMs, startMs + meta.durationMs);
+  } else if (meta?.frameCount && meta.frameCount > 1 && dtMs > 0) {
+    endMs = Math.max(endMs, startMs + (meta.frameCount - 1) * dtMs);
+  }
+
+  const mult = meta?.variableFrameRate ? th.vfrGapMultiplier : th.gapMultiplier;
+  const gapThresholdMs = dtMs > 0 ? +(dtMs * mult).toFixed(3) : 0;
+
+  return {
+    dtMs: +dtMs.toFixed(4),
+    gapThresholdMs,
+    startMs,
+    endMs,
+    source,
+  };
+}
+
+/**
+ * Sample a sorted track at exact timestamp t without bridging across explicit nulls or dropped-frame gaps.
+ * Distinguishes valid samples, explicit null entries, real missing-frame gaps, and head/tail truncation.
+ */
+function sampleTrackAt(sortedPts: TrackPoint[], t: number, tb: ResolvedTrackTimebase): SampleStatus {
+  if (!sortedPts.length || tb.dtMs <= 0) return { status: "missing_gap" };
+  const exactSnapMs = Math.min(2.0, Math.max(0.5, tb.dtMs * 0.25));
+  const firstT = sortedPts[0].t;
+  const lastT = sortedPts[sortedPts.length - 1].t;
+
+  if (t < firstT - exactSnapMs) return { status: "truncated_head" };
+  if (t > lastT + exactSnapMs) return { status: "truncated_tail" };
+
+  // 1. Exact timestamp match (binary/linear scan on nearest point within snap tolerance)
+  let bestIdx = -1;
+  let bestDist = Infinity;
+  for (let i = 0; i < sortedPts.length; i++) {
+    const dist = Math.abs(sortedPts[i].t - t);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+    if (sortedPts[i].t > t + exactSnapMs) break;
+  }
+  if (bestIdx >= 0 && bestDist <= exactSnapMs) {
+    const p = sortedPts[bestIdx];
+    return p.x !== null && p.y !== null ? { status: "valid", x: p.x, y: p.y } : { status: "explicit_null" };
+  }
+
+  // 2. Find tight bracketing samples [lo, lo + 1] with a.t <= t <= b.t
   let lo = -1;
-  for (let i = 0; i < refPoints.length - 1; i++) {
-    if (refPoints[i].t <= t && refPoints[i + 1].t >= t) {
+  for (let i = 0; i < sortedPts.length - 1; i++) {
+    if (sortedPts[i].t <= t && sortedPts[i + 1].t >= t) {
       lo = i;
       break;
     }
   }
-  if (lo < 0) return null;
-  const a = refPoints[lo];
-  const b = refPoints[lo + 1];
-  if (a.x === null || a.y === null || b.x === null || b.y === null) return null;
+  if (lo < 0) return { status: "missing_gap" };
+
+  const a = sortedPts[lo];
+  const b = sortedPts[lo + 1];
+  if (a.x === null || a.y === null || b.x === null || b.y === null) {
+    return { status: "explicit_null" };
+  }
+
   const dt = b.t - a.t;
-  if (dt <= 1e-9) return { x: a.x, y: a.y };
+  if (dt > tb.gapThresholdMs) {
+    // Do NOT interpolate across missing/dropped frame holes
+    return { status: "missing_gap" };
+  }
+  if (dt <= 1e-9) return { status: "valid", x: a.x, y: a.y };
+
   const alpha = (t - a.t) / dt;
   return {
+    status: "valid",
     x: a.x + (b.x - a.x) * alpha,
     y: a.y + (b.y - a.y) * alpha,
   };
+}
+
+function buildExpectedGrid(windowStartMs: number, windowEndMs: number, stepMs: number): number[] {
+  if (!(stepMs > 0) || windowEndMs < windowStartMs) return [];
+  const span = windowEndMs - windowStartMs;
+  const count = Math.floor(span / stepMs + 1e-6) + 1;
+  const grid: number[] = [];
+  for (let i = 0; i < count; i++) {
+    grid.push(+(windowStartMs + i * stepMs).toFixed(3));
+  }
+  // Include windowEndMs if within a significant fraction (> 0.5 step) past the last grid point
+  if (grid.length > 0 && windowEndMs - grid[grid.length - 1] > stepMs * 0.5) {
+    grid.push(+windowEndMs.toFixed(3));
+  }
+  return grid;
 }
 
 function computeRange(vals: number[]): number {
@@ -376,52 +545,108 @@ function buildAxisMetrics(
 }
 
 /**
- * Align clone and reference trajectories at exact timestamp t (offset = 0, never auto-shifted)
- * and evaluate X, Y, 2D positional errors, valid trajectory coverage, and easing family match.
+ * Align clone and reference trajectories over the COMPLETE expected timebase grid (offset = 0, never auto-shifted)
+ * and evaluate reference coverage, clone coverage, effective overlap coverage, X/Y/2D positional errors, and easing family.
+ *
+ * Unlike naive point-list iteration, deleted frames, head/tail truncation, and explicit null frames all reduce
+ * coverage honestly and are NEVER masked by interpolating across missing gaps.
  */
 export function evaluateTrajectoryAgainstReference(
   clonePoints: TrackPoint[],
   refPoints: TrackPoint[],
-  overrides: Partial<TrajectoryThresholds> = {}
+  overrides: Partial<TrajectoryThresholds> = {},
+  meta?: { ref?: TrackTimebaseMeta; clone?: TrackTimebaseMeta }
 ): ReferenceTrajectoryComparison {
   const th: TrajectoryThresholds = { ...DEFAULT_TRAJECTORY_THRESHOLDS, ...overrides };
   const sortedRef = [...refPoints].sort((a, b) => a.t - b.t);
   const sortedClone = [...clonePoints].sort((a, b) => a.t - b.t);
 
-  const refMinT = sortedRef.length ? sortedRef[0].t - 0.5 : Infinity;
-  const refMaxT = sortedRef.length ? sortedRef[sortedRef.length - 1].t + 0.5 : -Infinity;
+  const refTb = resolveTrackTimebase(sortedRef, meta?.ref, th);
+  const cloneTb = resolveTrackTimebase(sortedClone, meta?.clone, th);
 
-  let expectedFrames = 0;
+  // Use the coarser nominal sampling step when comparing different frame rates (e.g. 25fps vs 30fps or 60Hz DOM vs 25fps video)
+  // so legitimate cross-framerate comparison evaluates at the shared observable cadence without inventing phantom frames.
+  const evalStepMs =
+    refTb.dtMs > 0 && cloneTb.dtMs > 0
+      ? Math.max(refTb.dtMs, cloneTb.dtMs)
+      : Math.max(refTb.dtMs, cloneTb.dtMs);
+  const crossFramerate =
+    refTb.dtMs > 0 && cloneTb.dtMs > 0 && Math.abs(refTb.dtMs - cloneTb.dtMs) / Math.max(refTb.dtMs, cloneTb.dtMs) > 0.05;
+
+  const windowStartMs = Math.min(refTb.startMs, cloneTb.startMs);
+  const windowEndMs = Math.max(refTb.endMs, cloneTb.endMs);
+  const grid = buildExpectedGrid(windowStartMs, windowEndMs, evalStepMs);
+
+  const refBreakdown: TrackCoverageBreakdown = {
+    expectedFrames: grid.length,
+    validFrames: 0,
+    explicitNullFrames: 0,
+    missingGapFrames: 0,
+    truncatedHeadFrames: 0,
+    truncatedTailFrames: 0,
+    coverage: 0,
+    samplingDtMs: refTb.dtMs,
+    gapThresholdMs: refTb.gapThresholdMs,
+    timebaseSource: refTb.source,
+  };
+  const cloneBreakdown: TrackCoverageBreakdown = {
+    expectedFrames: grid.length,
+    validFrames: 0,
+    explicitNullFrames: 0,
+    missingGapFrames: 0,
+    truncatedHeadFrames: 0,
+    truncatedTailFrames: 0,
+    coverage: 0,
+    samplingDtMs: cloneTb.dtMs,
+    gapThresholdMs: cloneTb.gapThresholdMs,
+    timebaseSource: cloneTb.source,
+  };
+
   let matchedFrames = 0;
-  let missingCloneFrames = 0;
-  let missingRefFrames = 0;
-
   const diffsX: number[] = [];
   const diffsY: number[] = [];
   const diffs2d: number[] = [];
 
-  for (const cp of sortedClone) {
-    if (cp.t < refMinT || cp.t > refMaxT) continue;
-    expectedFrames++;
-    if (cp.x === null || cp.y === null) {
-      missingCloneFrames++;
-      continue;
+  for (const t of grid) {
+    const r = sampleTrackAt(sortedRef, t, refTb);
+    const c = sampleTrackAt(sortedClone, t, cloneTb);
+
+    if (r.status === "valid") refBreakdown.validFrames++;
+    else if (r.status === "explicit_null") refBreakdown.explicitNullFrames++;
+    else if (r.status === "missing_gap") refBreakdown.missingGapFrames++;
+    else if (r.status === "truncated_head") refBreakdown.truncatedHeadFrames++;
+    else if (r.status === "truncated_tail") refBreakdown.truncatedTailFrames++;
+
+    if (c.status === "valid") cloneBreakdown.validFrames++;
+    else if (c.status === "explicit_null") cloneBreakdown.explicitNullFrames++;
+    else if (c.status === "missing_gap") cloneBreakdown.missingGapFrames++;
+    else if (c.status === "truncated_head") cloneBreakdown.truncatedHeadFrames++;
+    else if (c.status === "truncated_tail") cloneBreakdown.truncatedTailFrames++;
+
+    if (r.status === "valid" && c.status === "valid") {
+      matchedFrames++;
+      const dx = c.x - r.x;
+      const dy = c.y - r.y;
+      diffsX.push(dx);
+      diffsY.push(dy);
+      diffs2d.push(Math.hypot(dx, dy));
     }
-    const rp = interpolateRefAt(sortedRef, cp.t);
-    if (!rp) {
-      missingRefFrames++;
-      continue;
-    }
-    matchedFrames++;
-    const dx = cp.x - rp.x;
-    const dy = cp.y - rp.y;
-    diffsX.push(dx);
-    diffsY.push(dy);
-    diffs2d.push(Math.hypot(dx, dy));
   }
 
-  const validCoverage = expectedFrames > 0 ? +(matchedFrames / expectedFrames).toFixed(4) : 0;
-  const passCoverage = expectedFrames > 0 && validCoverage >= th.minCoverage;
+  const expectedFrames = grid.length;
+  refBreakdown.coverage = expectedFrames > 0 ? +(refBreakdown.validFrames / expectedFrames).toFixed(4) : 0;
+  cloneBreakdown.coverage = expectedFrames > 0 ? +(cloneBreakdown.validFrames / expectedFrames).toFixed(4) : 0;
+  const effectiveOverlapCoverage = expectedFrames > 0 ? +(matchedFrames / expectedFrames).toFixed(4) : 0;
+
+  const missingRefFrames = expectedFrames - refBreakdown.validFrames;
+  const missingCloneFrames = expectedFrames - cloneBreakdown.validFrames;
+
+  const insufficientData = expectedFrames < 2 || refTb.dtMs <= 0 || cloneTb.dtMs <= 0 || matchedFrames < 2;
+  const passCoverage =
+    !insufficientData &&
+    refBreakdown.coverage >= th.minCoverage &&
+    cloneBreakdown.coverage >= th.minCoverage &&
+    effectiveOverlapCoverage >= th.minCoverage;
 
   const refValid = sortedRef.filter((p): p is { t: number; x: number; y: number } => p.x !== null && p.y !== null);
   const cloneValid = sortedClone.filter((p): p is { t: number; x: number; y: number } => p.x !== null && p.y !== null);
@@ -439,33 +664,81 @@ export function evaluateTrajectoryAgainstReference(
 
   const refFit = fitMotionCurveFromPoints(sortedRef, th.minMotionDistancePx);
   const cloneFit = fitMotionCurveFromPoints(sortedClone, th.minMotionDistancePx);
-  const familyMatch = !th.requireEasingFamilyMatch || refFit.family === cloneFit.family;
+  const familyMatch = !insufficientData && (!th.requireEasingFamilyMatch || refFit.family === cloneFit.family);
 
   const failReasons: string[] = [];
+  if (insufficientData) {
+    failReasons.push(
+      `insufficient trajectory data to verify (expectedGrid=${expectedFrames}, matched=${matchedFrames}, refSource=${refTb.source}, cloneSource=${cloneTb.source})`
+    );
+  }
   if (!passCoverage) {
-    failReasons.push(`valid coverage ${(validCoverage * 100).toFixed(1)}% < ${(th.minCoverage * 100).toFixed(1)}% (matched ${matchedFrames}/${expectedFrames})`);
+    const details: string[] = [];
+    if (refBreakdown.coverage < th.minCoverage) {
+      details.push(
+        `ref=${(refBreakdown.coverage * 100).toFixed(1)}% (null=${refBreakdown.explicitNullFrames}, gap=${refBreakdown.missingGapFrames}, headTrunc=${refBreakdown.truncatedHeadFrames}, tailTrunc=${refBreakdown.truncatedTailFrames})`
+      );
+    }
+    if (cloneBreakdown.coverage < th.minCoverage) {
+      details.push(
+        `clone=${(cloneBreakdown.coverage * 100).toFixed(1)}% (null=${cloneBreakdown.explicitNullFrames}, gap=${cloneBreakdown.missingGapFrames}, headTrunc=${cloneBreakdown.truncatedHeadFrames}, tailTrunc=${cloneBreakdown.truncatedTailFrames})`
+      );
+    }
+    details.push(`overlap=${(effectiveOverlapCoverage * 100).toFixed(1)}% (${matchedFrames}/${expectedFrames})`);
+    failReasons.push(`valid coverage below ${(th.minCoverage * 100).toFixed(1)}%: ${details.join("; ")}`);
   }
-  if (!xMetrics.pass) {
-    failReasons.push(`X trajectory mismatch: mean=${xMetrics.meanAbsDiffPx}px (limit ${xMetrics.limits.meanAbsDiffPx}px), max=${xMetrics.maxAbsDiffPx}px (limit ${xMetrics.limits.maxAbsDiffPx}px), nRMSE=${xMetrics.normalizedRmse} (limit ${xMetrics.limits.normalizedRmse})`);
+  if (!insufficientData && !xMetrics.pass) {
+    failReasons.push(
+      `X trajectory mismatch: mean=${xMetrics.meanAbsDiffPx}px (limit ${xMetrics.limits.meanAbsDiffPx}px), max=${xMetrics.maxAbsDiffPx}px (limit ${xMetrics.limits.maxAbsDiffPx}px), nRMSE=${xMetrics.normalizedRmse} (limit ${xMetrics.limits.normalizedRmse})`
+    );
   }
-  if (!yMetrics.pass) {
-    failReasons.push(`Y trajectory mismatch: mean=${yMetrics.meanAbsDiffPx}px (limit ${yMetrics.limits.meanAbsDiffPx}px), max=${yMetrics.maxAbsDiffPx}px (limit ${yMetrics.limits.maxAbsDiffPx}px), nRMSE=${yMetrics.normalizedRmse} (limit ${yMetrics.limits.normalizedRmse})`);
+  if (!insufficientData && !yMetrics.pass) {
+    failReasons.push(
+      `Y trajectory mismatch: mean=${yMetrics.meanAbsDiffPx}px (limit ${yMetrics.limits.meanAbsDiffPx}px), max=${yMetrics.maxAbsDiffPx}px (limit ${yMetrics.limits.maxAbsDiffPx}px), nRMSE=${yMetrics.normalizedRmse} (limit ${yMetrics.limits.normalizedRmse})`
+    );
   }
-  if (!d2Metrics.pass) {
-    failReasons.push(`2D trajectory mismatch: mean=${d2Metrics.meanAbsDiffPx}px (limit ${d2Metrics.limits.meanAbsDiffPx}px), max=${d2Metrics.maxAbsDiffPx}px (limit ${d2Metrics.limits.maxAbsDiffPx}px), nRMSE=${d2Metrics.normalizedRmse} (limit ${d2Metrics.limits.normalizedRmse})`);
+  if (!insufficientData && !d2Metrics.pass) {
+    failReasons.push(
+      `2D trajectory mismatch: mean=${d2Metrics.meanAbsDiffPx}px (limit ${d2Metrics.limits.meanAbsDiffPx}px), max=${d2Metrics.maxAbsDiffPx}px (limit ${d2Metrics.limits.maxAbsDiffPx}px), nRMSE=${d2Metrics.normalizedRmse} (limit ${d2Metrics.limits.normalizedRmse})`
+    );
   }
-  if (!familyMatch) {
+  if (!insufficientData && !familyMatch) {
     failReasons.push(`easing family mismatch: ref=${refFit.family} (${refFit.easingName}) vs clone=${cloneFit.family} (${cloneFit.easingName})`);
   }
 
+  const passReferenceMatch = !insufficientData && failReasons.length === 0;
+  const verificationStatus: "verified_pass" | "verified_fail" | "unverified" = insufficientData
+    ? "unverified"
+    : passReferenceMatch
+      ? "verified_pass"
+      : "verified_fail";
+
   return {
     alignedBy: "timestamp_ms_offset_0",
+    verificationStatus,
     thresholds: th,
+    timebase: {
+      windowStartMs: +windowStartMs.toFixed(3),
+      windowEndMs: +windowEndMs.toFixed(3),
+      evalStepMs: +evalStepMs.toFixed(4),
+      expectedGridFrames: expectedFrames,
+      refTimebaseSource: refTb.source,
+      cloneTimebaseSource: cloneTb.source,
+      crossFramerate,
+    },
+    coverage: {
+      reference: refBreakdown,
+      clone: cloneBreakdown,
+      effectiveOverlapFrames: matchedFrames,
+      effectiveOverlapCoverage,
+      minRequiredCoverage: th.minCoverage,
+      passCoverage,
+    },
     expectedFrames,
     matchedFrames,
     missingCloneFrames,
     missingRefFrames,
-    validCoverage,
+    validCoverage: effectiveOverlapCoverage,
     passCoverage,
     x: xMetrics,
     y: yMetrics,
@@ -487,7 +760,7 @@ export function evaluateTrajectoryAgainstReference(
       },
       familyMatch,
     },
-    passReferenceMatch: failReasons.length === 0,
+    passReferenceMatch,
     failReasons,
   };
 }

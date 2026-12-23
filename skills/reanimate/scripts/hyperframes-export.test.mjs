@@ -138,17 +138,26 @@ test("P2 manual-params + self-consistency-only mode: generate, render locally, v
   const orig = report.variants[0];
   const recolor = report.variants[1];
 
+  assert.equal(orig.checkStatus, "passed");
+  assert.equal(orig.checkPassed, true);
   assert.equal(orig.trajectoryComparison.verificationMode, "reference-trajectory-match");
   assert.equal(orig.pixelComparison.rawOffset0.passPixels, true);
   assert.equal(orig.pixelComparison.rawOffset0.passTiming, true);
   assert.equal(orig.trajectoryComparison.passTrajectory, true, JSON.stringify(orig.trajectoryComparison.failReasons));
   assert.ok(orig.trajectoryComparison.referenceComparison.validCoverage >= 0.95);
 
+  assert.equal(recolor.checkStatus, "skipped");
+  assert.equal(recolor.checkPassed, null, "skipped check on recolored variant must NOT report checkPassed=true");
   assert.equal(recolor.pixelComparison.rawOffset0.passPixels, false);
   assert.ok(recolor.pixelComparison.rawOffset0.meanMismatch > 0.9);
   assert.equal(recolor.trajectoryComparison.passTrajectory, true, JSON.stringify(recolor.trajectoryComparison.failReasons));
 
-  // 2. Verify WITHOUT --ref-track: MUST report self-consistency-only and NEVER claim reference match PASS
+  const mdReport = readFileSync(join(verDir, "verification-report.md"), "utf8");
+  assert.match(mdReport, /\| original \| PASSED \|/);
+  assert.match(mdReport, /\| recolored \| SKIPPED \|/);
+
+  // 2. Verify WITHOUT --ref-track and WITH --skip-check:
+  //    MUST report self-consistency-only AND checkStatus="skipped" (checkPassed=null, NEVER true!)
   const selfDir = join(root, "hf-verify-self");
   const selfVer = await runBunAsync("hyperframes-export.ts", [
     "verify", "--project", projDir, "--ref-frames", join(refDir, "frames"),
@@ -157,6 +166,10 @@ test("P2 manual-params + self-consistency-only mode: generate, render locally, v
   ]);
   assert.equal(selfVer.status, 0, selfVer.stderr);
   const selfRep = JSON.parse(readFileSync(join(selfDir, "verification-report.json"), "utf8"));
+  assert.equal(selfRep.variants[0].checkStatus, "skipped");
+  assert.equal(selfRep.variants[0].checkPassed, null, "--skip-check must NEVER report checkPassed=true");
+  const selfMd = readFileSync(join(selfDir, "verification-report.md"), "utf8");
+  assert.match(selfMd, /\| original \| SKIPPED \|/);
   const selfTrk = selfRep.variants[0].trajectoryComparison;
   assert.equal(selfTrk.verificationMode, "self-consistency-only");
   assert.equal(selfTrk.referenceMatchStatus, "unverified_no_ref_track");

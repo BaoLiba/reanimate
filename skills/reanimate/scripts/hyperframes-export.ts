@@ -15,8 +15,23 @@ import {
   evaluateTrajectoryAgainstReference,
   extractTrackPoints,
   fitMotionCurveFromPoints,
+  type TrackTimebaseMeta,
   type TrajectoryThresholds,
 } from "./trajectory-eval.ts";
+
+export type CheckStatus = "passed" | "failed" | "skipped";
+
+export function checkStatusToPassed(status: CheckStatus): boolean | null {
+  if (status === "passed") return true;
+  if (status === "failed") return false;
+  return null;
+}
+
+export function formatCheckStatusLabel(status: CheckStatus): string {
+  if (status === "passed") return "PASSED";
+  if (status === "failed") return "FAILED";
+  return "SKIPPED";
+}
 
 const HELP = `
 hyperframes-export.ts — local HyperFrames HTML + GSAP generator and verification runner (optional P2 module).
@@ -459,6 +474,31 @@ function runCommandOrThrow(cmd: string, args: string[], cwd: string, label: stri
   return res.stdout;
 }
 
+function inferRefTimebaseMeta(refTrackPath: string): TrackTimebaseMeta | undefined {
+  const dir = dirname(refTrackPath);
+  const vtPath = join(dir, "video-track.json");
+  if (existsSync(vtPath)) {
+    const vt = readJson(vtPath);
+    return {
+      fps: vt.video?.nominalFps || vt.video?.measuredFps || undefined,
+      durationMs: vt.video?.durationMs,
+      frameCount: vt.video?.frameCount,
+      startMs: 0,
+    };
+  }
+  const capPath = join(dir, "capture.json");
+  if (existsSync(capPath)) {
+    const cap = readJson(capPath);
+    if (cap.clock === "virtual" && cap.rafHz && cap.duration) {
+      return {
+        fps: Number(cap.rafHz),
+        durationMs: Number(cap.duration),
+      };
+    }
+  }
+  return undefined;
+}
+
 function evaluateVariant(opts: {
   name: string;
   projectDir: string;
@@ -482,16 +522,22 @@ function evaluateVariant(opts: {
   const expectedStartMs = opts.manifest.motion.startMs;
   const expectedEndMs = opts.manifest.motion.endMs;
 
-  // 1. Preflight check (local lint + runtime validation)
-  const checkPassed = true;
+  // 1. Preflight check (local lint + runtime validation): explicitly distinguish passed / failed / skipped
+  let checkStatus: CheckStatus = "skipped";
   if (!opts.skipCheck) {
-    runCommandOrThrow(
+    const checkRes = spawnSync(
       opts.hf.cmd,
       [...opts.hf.prefix, "check", "--no-craft", "--no-contrast", "--no-browser-gpu", "--json", opts.projectDir],
-      opts.projectDir,
-      `hyperframes check (${opts.name})`
+      { cwd: opts.projectDir, encoding: "utf8", maxBuffer: 64 << 20, timeout: 180000 }
     );
+    if (checkRes.error || checkRes.status !== 0) {
+      checkStatus = "failed";
+      const detail = checkRes.error ? checkRes.error.message : `${checkRes.stderr}\n${checkRes.stdout}`.trim();
+      throw new Error(`hyperframes check (${opts.name}) failed (checkStatus=${checkStatus}):\n${detail}`);
+    }
+    checkStatus = "passed";
   }
+  const checkPassed = checkStatusToPassed(checkStatus);
 
   // 2. Local offline render to MP4
   const videoPath = join(opts.outDir, "render.mp4");
@@ -586,7 +632,7 @@ function evaluateVariant(opts: {
   // valid coverage, normalized RMSE, and easing family. Without --ref-track, mark self-consistency-only.
   let referenceComparison = null;
   let verificationMode: "reference-trajectory-match" | "self-consistency-only" = "self-consistency-only";
-  let referenceMatchStatus: "pass" | "fail" | "unverified_no_ref_track" = "unverified_no_ref_track";
+  let referenceMatchStatus: "pass" | "fail" | "unverified_no_ref_track" | "unverified_insufficient_data" = "unverified_no_ref_track";
   let passReferenceMatch: boolean | null = null;
   let passTrajectory: boolean | null = null;
   let failReasons: string[] = [];
@@ -594,13 +640,23 @@ function evaluateVariant(opts: {
   if (opts.refTrack) {
     verificationMode = "reference-trajectory-match";
     const refTrackJson = readJson(opts.refTrack);
+    const cloneMeta: TrackTimebaseMeta = {
+      fps: vt.video?.nominalFps || vt.video?.measuredFps || fps,
+      durationMs: vt.video?.durationMs,
+      frameCount: vt.video?.frameCount,
+      startMs: 0,
+    };
+    const refMeta = inferRefTimebaseMeta(opts.refTrack);
     referenceComparison = evaluateTrajectoryAgainstReference(
       extractTrackPoints(cloneTrackJson, opts.selector),
       extractTrackPoints(refTrackJson, opts.selector),
-      opts.thresholds
+      opts.thresholds,
+      { ref: refMeta, clone: cloneMeta }
     );
     passReferenceMatch = referenceComparison.passReferenceMatch;
-    referenceMatchStatus = passReferenceMatch ? "pass" : "fail";
+    referenceMatchStatus = referenceComparison.verificationStatus === "unverified"
+      ? "unverified_insufficient_data"
+      : (passReferenceMatch ? "pass" : "fail");
     passTrajectory = passReferenceMatch;
     failReasons = referenceComparison.failReasons;
   } else {
@@ -611,6 +667,7 @@ function evaluateVariant(opts: {
     variant: opts.name,
     theme: opts.variables ? { background: opts.variables.bgColor, dotColor: opts.variables.dotColor } : opts.manifest.theme,
     hyperframesVersion: opts.hf.version,
+    checkStatus,
     checkPassed,
     framesRendered: vt.video.frameCount,
     pixelComparison: {
@@ -763,21 +820,24 @@ if (import.meta.main) {
       ``,
       `## Pixel Diff vs Reference Trajectory Diff (Separated)`,
       ``,
-      `| Variant | Theme (bg / dot) | Raw Offset=0 Pixel Mismatch | Raw Timing Err (start/end) | Auto-Align Offset & Mismatch | Ref Trajectory X/Y mean & max (px) | nRMSE (X/Y) | Coverage | Easing (ref → clone) | Trajectory Verdict |`,
-      `|---|---|---|---|---|---|---|---|---|---|`,
+      `| Variant | Preflight Check | Theme (bg / dot) | Raw Offset=0 Pixel Mismatch | Raw Timing Err (start/end) | Auto-Align Offset & Mismatch | Ref Trajectory X/Y mean & max (px) | nRMSE (X/Y) | Coverage (ref / clone / overlap) | Easing (ref → clone) | Trajectory Verdict |`,
+      `|---|---|---|---|---|---|---|---|---|---|---|`,
       ...variants.map((v) => {
         const raw = v.pixelComparison.rawOffset0;
         const auto = v.pixelComparison.autoAligned;
         const trk = v.trajectoryComparison;
         const rc = trk.referenceComparison;
+        const checkCol = formatCheckStatusLabel(v.checkStatus);
         const xyErr = rc ? `X:${rc.x.meanAbsDiffPx}/${rc.x.maxAbsDiffPx}, Y:${rc.y.meanAbsDiffPx}/${rc.y.maxAbsDiffPx}` : "N/A (no ref-track)";
         const nrmse = rc ? `${rc.x.normalizedRmse} / ${rc.y.normalizedRmse}` : "N/A";
-        const cov = rc ? `${(rc.validCoverage * 100).toFixed(1)}%` : `${((trk.trackedFrames / Math.max(1, v.framesRendered)) * 100).toFixed(1)}%`;
+        const cov = rc
+          ? `${(rc.coverage.reference.coverage * 100).toFixed(1)}% / ${(rc.coverage.clone.coverage * 100).toFixed(1)}% / ${(rc.coverage.effectiveOverlapCoverage * 100).toFixed(1)}%`
+          : `${((trk.trackedFrames / Math.max(1, v.framesRendered)) * 100).toFixed(1)}%`;
         const easeCol = rc ? `${rc.easing.reference.family} → ${rc.easing.clone.family}` : `self:${trk.jointFit.family}`;
         const verdict = trk.verificationMode === "self-consistency-only"
           ? `SELF-ONLY (${trk.passSelfConsistency ? "self-ok" : "self-fail"}, ref unverified)`
           : (trk.passTrajectory ? "PASS" : `FAIL (${trk.failReasons.join("; ")})`);
-        return `| ${v.variant} | \`${v.theme.background}\` / \`${v.theme.dotColor}\` | ${(raw.meanMismatch * 100).toFixed(2)}% (${raw.passPixels ? "PASS" : "FAIL"}) | ${raw.timingErrorS.startS}s / ${raw.timingErrorS.endS}s (${raw.passTiming ? "PASS" : "FAIL"}) | offset ${auto.offset}, ${(auto.meanMismatch * 100).toFixed(2)}% | ${xyErr} | ${nrmse} | ${cov} | ${easeCol} | ${verdict} |`;
+        return `| ${v.variant} | ${checkCol} | \`${v.theme.background}\` / \`${v.theme.dotColor}\` | ${(raw.meanMismatch * 100).toFixed(2)}% (${raw.passPixels ? "PASS" : "FAIL"}) | ${raw.timingErrorS.startS}s / ${raw.timingErrorS.endS}s (${raw.passTiming ? "PASS" : "FAIL"}) | offset ${auto.offset}, ${(auto.meanMismatch * 100).toFixed(2)}% | ${xyErr} | ${nrmse} | ${cov} | ${easeCol} | ${verdict} |`;
       }),
       ``,
     ];
