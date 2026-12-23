@@ -68,7 +68,11 @@ try {
   // Optional: fallback to OpenCV CAP_PROP_POS_MSEC when ffmpeg-static is absent
 }
 
-const res = spawnSync(py.cmd, pyArgs, { encoding: "utf8", maxBuffer: 64 << 20 });
+const res = spawnSync(py.cmd, pyArgs, {
+  encoding: "utf8",
+  maxBuffer: 64 << 20,
+  env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" },
+});
 if (res.stdout) process.stdout.write(res.stdout);
 if (res.stderr) process.stderr.write(res.stderr);
 if (res.error) throw new Error(`failed to run ${py.cmd}: ${res.error.message}`);

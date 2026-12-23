@@ -8,6 +8,7 @@ import { PNG } from "pngjs";
 import { comparisonRows } from "./sheet-range.ts";
 import { traceFilename } from "./gl.ts";
 import { toPageUrl, formatBrowserLaunchError } from "./lib.ts";
+import { evaluateTrajectoryAgainstReference, fitMotionCurveFromPoints } from "./trajectory-eval.ts";
 // Run with Node 22.18+ after installing the script dependencies.
 
 function compare(t, startA, startB, args = []) {
@@ -103,4 +104,76 @@ test("formatBrowserLaunchError surfaces actionable setup instructions", () => {
   const err = formatBrowserLaunchError(new Error("browserType.launch: Executable doesn't exist at /x/chrome"));
   assert.match(err.message, /Playwright Chromium failed to launch/);
   assert.match(err.message, /setup\.(ps1|sh)/);
+});
+
+function synthTrack(curveFn, delayMs = 200, durationMs = 600, travelX = 240, fps = 25, totalMs = 1200, missingFrames = new Set()) {
+  const pts = [];
+  const step = 1000 / fps;
+  for (let i = 0; i <= Math.round(totalMs / step); i++) {
+    const t = +(i * step).toFixed(2);
+    if (missingFrames.has(i)) {
+      pts.push({ t, x: null, y: null });
+      continue;
+    }
+    const u = Math.max(0, Math.min(1, (t - delayMs) / durationMs));
+    pts.push({ t, x: +(20 + travelX * curveFn(u)).toFixed(3), y: 70 });
+  }
+  return pts;
+}
+
+test("P0-B02 counterexample: quadratic ease-in reference vs linear clone with identical 240px / 200-800ms MUST FAIL", () => {
+  const refPts = synthTrack((u) => u * u, 200, 600, 240);
+  const clonePts = synthTrack((u) => u, 200, 600, 240);
+  const cmp = evaluateTrajectoryAgainstReference(clonePts, refPts);
+  assert.equal(cmp.passReferenceMatch, false, "ease-in vs linear MUST fail trajectory verification");
+  assert.ok(cmp.x.maxAbsDiffPx >= 55, `expected ~60px midpoint error, got ${cmp.x.maxAbsDiffPx}px`);
+  assert.ok(cmp.x.normalizedRmse > 0.05, `expected nRMSE > 0.05, got ${cmp.x.normalizedRmse}`);
+  assert.equal(cmp.easing.reference.family, "ease-in");
+  assert.equal(cmp.easing.clone.family, "linear");
+  assert.equal(cmp.easing.familyMatch, false);
+  assert.ok(cmp.failReasons.length >= 2);
+});
+
+test("P0-B02: static & short-distance trajectories do not divide by zero and enforce absolute px tolerance", () => {
+  const refStatic = synthTrack(() => 0, 200, 600, 0);
+  const cloneStaticOk = refStatic.map((p) => ({ ...p, x: p.x + 0.5, y: p.y - 0.5 }));
+  const ok = evaluateTrajectoryAgainstReference(cloneStaticOk, refStatic);
+  assert.equal(ok.passReferenceMatch, true);
+  assert.equal(ok.x.isStaticAxis, true);
+  assert.ok(Number.isFinite(ok.x.normalizedRmse));
+
+  const cloneStaticDrift = refStatic.map((p) => ({ ...p, x: p.x + 5, y: p.y }));
+  const bad = evaluateTrajectoryAgainstReference(cloneStaticDrift, refStatic);
+  assert.equal(bad.passReferenceMatch, false);
+});
+
+test("P0-B02: 120ms delay fails unshifted timestamp trajectory comparison and occlusion fails coverage", () => {
+  const refPts = synthTrack((u) => u, 200, 600, 240);
+  const latePts = synthTrack((u) => u, 320, 600, 240);
+  const lateCmp = evaluateTrajectoryAgainstReference(latePts, refPts);
+  assert.equal(lateCmp.passReferenceMatch, false, "120ms delay must fail unshifted trajectory check");
+  assert.ok(lateCmp.x.maxAbsDiffPx >= 45);
+
+  const occPts = synthTrack((u) => u, 200, 600, 240, 25, 1200, new Set([10, 11, 12, 13, 14, 15]));
+  const occCmp = evaluateTrajectoryAgainstReference(occPts, refPts);
+  assert.equal(occCmp.passCoverage, false);
+  assert.equal(occCmp.passReferenceMatch, false);
+  assert.ok(occCmp.validCoverage < 0.85);
+});
+
+test("P2 joint fitter automatically recovers linear, ease-in, ease-out, ease-in-out timing and family", () => {
+  const cases = [
+    ["linear", (u) => u, "linear"],
+    ["ease-in", (u) => u * u, "ease-in"],
+    ["ease-out", (u) => 1 - (1 - u) ** 2, "ease-out"],
+    ["ease-in-out", (u) => (u < 0.5 ? 2 * u * u : 1 - ((-2 * u + 2) ** 2) / 2), "ease-in-out"],
+  ];
+  for (const [label, fn, expectedFamily] of cases) {
+    const pts = synthTrack(fn, 200, 600, 240);
+    const fit = fitMotionCurveFromPoints(pts);
+    assert.equal(fit.family, expectedFamily, `${label}: expected ${expectedFamily}, got ${fit.family} (${fit.easingName})`);
+    assert.ok(Math.abs(fit.startMs - 200) <= 10, `${label}: startMs ${fit.startMs}`);
+    assert.ok(Math.abs(fit.durationMs - 600) <= 15, `${label}: durationMs ${fit.durationMs}`);
+    assert.ok(fit.rmse < 0.01, `${label}: rmse ${fit.rmse}`);
+  }
 });

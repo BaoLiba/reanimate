@@ -196,3 +196,56 @@ out.release()
   assert.equal(dropTest.status, 0, dropTest.stderr);
   assert.match(dropTest.stdout, /drop_ok/);
 });
+
+test("P0-B01: Chinese and space paths succeed under forced CP1252 non-UTF-8 environment", (t) => {
+  assert.ok(PY, "OpenCV (cv2) + numpy must be installed to run P0-B01 regression");
+  const root = mkdtempSync(join(tmpdir(), "reanimate 中文 编码 测试 "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // Create a short synthetic clip inside a Chinese + space path
+  const vidPath = join(root, "输入 视频.avi");
+  const genCode = `
+import cv2, numpy as np
+out = cv2.VideoWriter(r"${vidPath}", cv2.VideoWriter_fourcc(*"MJPG"), 25.0, (160, 100))
+for i in range(10):
+    img = np.full((100, 160, 3), (30, 30, 30), dtype=np.uint8)
+    cv2.circle(img, (30 + i * 8, 50), 12, (89, 186, 255), -1)
+    out.write(img)
+out.release()
+`;
+  const gen = spawnSync(PY.cmd, [...PY.prefix, "-c", genCode], {
+    encoding: "utf8",
+    env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" },
+  });
+  assert.equal(gen.status, 0, gen.stderr);
+
+  // 1. Direct track_video.py invocation under forced CP1252 / PYTHONUTF8=0 (simulating Windows CI runner)
+  const pyOutDir = join(root, "输出 目录 py");
+  const directPy = spawnSync(
+    PY.cmd,
+    [...PY.prefix, join(SCRIPTS_DIR, "track_video.py"), "--in", vidPath, "--roi", "18,38,24,24", "--out", pyOutDir, "--init-frame", "1"],
+    {
+      encoding: "utf8",
+      env: { ...process.env, PYTHONIOENCODING: "cp1252", PYTHONUTF8: "0" },
+    }
+  );
+  assert.equal(directPy.status, 0, `direct CP1252 run failed: ${directPy.stderr}`);
+  const parsedPy = JSON.parse(directPy.stdout);
+  assert.ok(parsedPy.out.includes("输出 目录 py"), `expected intact UTF-8 Chinese path, got ${parsedPy.out}`);
+  assert.equal(parsedPy.tracker.decodeMode, "streaming-single-frame");
+
+  // 2. Wrapper track-video.ts invocation with polluted CP1252 parent env
+  const tsOutDir = join(root, "输出 目录 ts");
+  const wrapTs = spawnSync(
+    BUN,
+    [join(SCRIPTS_DIR, "track-video.ts"), "--in", vidPath, "--roi", "18,38,24,24", "--out", tsOutDir],
+    {
+      encoding: "utf8",
+      cwd: REPO_ROOT,
+      env: { ...process.env, PYTHONIOENCODING: "cp1252", PYTHONUTF8: "0" },
+    }
+  );
+  assert.equal(wrapTs.status, 0, `track-video.ts under CP1252 failed: ${wrapTs.stderr}`);
+  const parsedTs = JSON.parse(wrapTs.stdout);
+  assert.ok(parsedTs.out.includes("输出 目录 ts"), `expected intact UTF-8 Chinese path from wrapper, got ${parsedTs.out}`);
+});

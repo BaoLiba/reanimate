@@ -2,10 +2,11 @@
 """
 Optional OpenCV single-target video motion tracker for BaoLiba Reanimate (P1).
 
-Reads real video timestamps (via FFmpeg showinfo PTS when provided, or OpenCV CAP_PROP_POS_MSEC),
-tracks a single target initialized from --roi x,y,w,h using normalized cross-correlation with
-subpixel peak refinement, reports per-frame confidence, marks lost/occluded frames as "unknown"
-(null coordinates, never zero-filled), and exports:
+Streams video frames with O(1) frame memory (no full-video preload), reads real video timestamps
+(via FFmpeg showinfo PTS when provided, or OpenCV CAP_PROP_POS_MSEC), tracks a single target
+initialized from --roi x,y,w,h using normalized cross-correlation with subpixel peak refinement,
+reports per-frame confidence, marks lost/occluded frames as "unknown" (null coordinates, never
+zero-filled), and exports:
   - video-track.json  (full metadata, coordinate system, fps, dropped frames, per-frame confidence)
   - track.json        (capture.ts-compatible track for easing.ts --track)
   - series-<prop>.json ([[t_ms, value], ...] for easing.ts --series)
@@ -14,14 +15,24 @@ subpixel peak refinement, reports per-frame confidence, marks lost/occluded fram
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Optional
+
+# Ensure UTF-8 stdout/stderr regardless of Windows console/locale code page (e.g. CP1252 on CI runners).
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="strict")
+        except Exception:
+            pass
 
 try:
     import cv2  # type: ignore
@@ -42,6 +53,49 @@ except ImportError as exc:
     sys.exit(2)
 
 
+def get_peak_memory_mb() -> Optional[float]:
+    """Return process peak RSS / working set in MiB using OS primitives (no extra dependencies)."""
+    try:
+        if sys.platform == "win32":
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_uint32),
+                    ("PageFaultCount", ctypes.c_uint32),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            counters = PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(counters)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            get_mem = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+            if get_mem is None:
+                psapi = ctypes.WinDLL("psapi", use_last_error=True)
+                get_mem = psapi.GetProcessMemoryInfo
+            get_mem.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+            get_mem.restype = ctypes.c_int
+            handle = kernel32.GetCurrentProcess()
+            if get_mem(handle, ctypes.byref(counters), counters.cb):
+                return round(counters.PeakWorkingSetSize / (1024.0 * 1024.0), 2)
+        else:
+            import resource
+
+            usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            # macOS reports bytes, Linux reports KiB
+            divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+            return round(usage / divisor, 2)
+    except Exception:
+        return None
+    return None
+
+
 def parse_rect(raw: str, name: str) -> tuple[int, int, int, int]:
     parts = [p.strip() for p in raw.split(",")]
     if len(parts) != 4:
@@ -53,7 +107,7 @@ def parse_rect(raw: str, name: str) -> tuple[int, int, int, int]:
 
 
 def extract_pts_ms_with_ffmpeg(video_path: str, ffmpeg_bin: str) -> Optional[list[float]]:
-    """Extract exact per-frame presentation timestamps (ms) via ffmpeg showinfo filter."""
+    """Stream ffmpeg showinfo stderr line-by-line to extract per-frame presentation timestamps (ms)."""
     if not ffmpeg_bin or not os.path.exists(ffmpeg_bin):
         return None
     cmd = [
@@ -68,12 +122,27 @@ def extract_pts_ms_with_ffmpeg(video_path: str, ffmpeg_bin: str) -> Optional[lis
         "null",
         "-",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if proc.returncode != 0:
-        return None
+    pts_re = re.compile(r"pts_time:([-+]?\d+(?:\.\d+)?)")
     pts_ms: list[float] = []
-    for match in re.finditer(r"pts_time:([-+]?\d+(?:\.\d+)?)", proc.stderr):
-        pts_ms.append(round(float(match.group(1)) * 1000.0, 3))
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stderr is not None
+    try:
+        for line in proc.stderr:
+            match = pts_re.search(line)
+            if match:
+                pts_ms.append(round(float(match.group(1)) * 1000.0, 3))
+    finally:
+        proc.stderr.close()
+        rc = proc.wait()
+    if rc != 0:
+        return None
     return pts_ms if pts_ms else None
 
 
@@ -250,7 +319,29 @@ def collect_tracking_breaks(observations: list[dict[str, Any]]) -> list[dict[str
     return breaks
 
 
+def sample_init_template(video_path: str, init_frame: int, rx: int, ry: int, rw: int, rh: int) -> tuple[Any, int, int]:
+    """Extract the template patch at init_frame > 0 with O(1) frame memory."""
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"OpenCV failed to open video: {video_path}")
+    try:
+        idx = 0
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                raise ValueError(f"--init-frame {init_frame} out of range (decoded {idx} frames)")
+            if idx == init_frame:
+                h, w = frame.shape[:2]
+                if rx < 0 or ry < 0 or rx + rw > w or ry + rh > h:
+                    raise ValueError(f"--roi {rx},{ry},{rw},{rh} exceeds video bounds {w}x{h}")
+                return frame[ry : ry + rh, rx : rx + rw].copy(), w, h
+            idx += 1
+    finally:
+        cap.release()
+
+
 def main() -> int:
+    t_wall_start = time.perf_counter()
     parser = argparse.ArgumentParser(description="OpenCV single-target video motion tracker")
     parser.add_argument("--in", dest="input_path", required=True, help="Input video file path")
     parser.add_argument("--roi", required=True, help="Initial target ROI x,y,w,h in source pixels")
@@ -270,8 +361,25 @@ def main() -> int:
         sys.stderr.write(f"Input video not found: {video_path}\n")
         return 1
 
+    if args.init_frame < 0:
+        sys.stderr.write(f"--init-frame must be >= 0 (got {args.init_frame})\n")
+        return 1
+
     rx, ry, rw, rh = parse_rect(args.roi, "--roi")
     search_region = parse_rect(args.search_region, "--search-region") if args.search_region else None
+
+    # Pre-read exact PTS timestamps with streaming ffmpeg showinfo when available
+    ffmpeg_pts = extract_pts_ms_with_ffmpeg(video_path, args.ffmpeg) if args.ffmpeg else None
+
+    template: Any = None
+    width = 0
+    height = 0
+    if args.init_frame > 0:
+        try:
+            template, width, height = sample_init_template(video_path, args.init_frame, rx, ry, rw, rh)
+        except (RuntimeError, ValueError) as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 1
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -279,36 +387,110 @@ def main() -> int:
         return 1
 
     nominal_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-    width = int(round(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0))
-    height = int(round(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0))
-
-    # Pre-read exact PTS timestamps with ffmpeg when available
-    ffmpeg_pts = extract_pts_ms_with_ffmpeg(video_path, args.ffmpeg) if args.ffmpeg else None
-
-    frames_bgr: list[Any] = []
-    cv_pos_ms: list[float] = []
-    while True:
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            break
-        frames_bgr.append(frame)
-        cv_pos_ms.append(float(cap.get(cv2.CAP_PROP_POS_MSEC)))
-    cap.release()
-
-    if not frames_bgr:
-        sys.stderr.write(f"No frames decoded from video: {video_path}\n")
-        return 1
-
     if width <= 0 or height <= 0:
-        height, width = frames_bgr[0].shape[:2]
+        width = int(round(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0))
+        height = int(round(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0))
 
-    frame_count = len(frames_bgr)
-    if args.init_frame < 0 or args.init_frame >= frame_count:
-        sys.stderr.write(f"--init-frame {args.init_frame} out of range [0, {frame_count - 1}]\n")
-        return 1
+    last_x = float(rx)
+    last_y = float(ry)
+    origin_x = float(rx)
+    origin_y = float(ry)
+    gx0, gy0, gx1, gy1 = 0, 0, 0, 0
 
-    if rx < 0 or ry < 0 or rx + rw > width or ry + rh > height:
-        sys.stderr.write(f"--roi {rx},{ry},{rw},{rh} exceeds video bounds {width}x{height}\n")
+    cv_pos_ms: list[float] = []
+    observations: list[dict[str, Any]] = []
+    frame_idx = 0
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            cv_pos_ms.append(float(cap.get(cv2.CAP_PROP_POS_MSEC)))
+
+            if frame_idx == 0:
+                fh, fw = frame.shape[:2]
+                if width <= 0 or height <= 0:
+                    width, height = fw, fh
+                if rx < 0 or ry < 0 or rx + rw > width or ry + rh > height:
+                    sys.stderr.write(f"--roi {rx},{ry},{rw},{rh} exceeds video bounds {width}x{height}\n")
+                    return 1
+                if search_region is not None:
+                    gx0 = max(0, search_region[0])
+                    gy0 = max(0, search_region[1])
+                    gx1 = min(width, search_region[0] + search_region[2])
+                    gy1 = min(height, search_region[1] + search_region[3])
+                else:
+                    gx0, gy0, gx1, gy1 = 0, 0, width, height
+                if template is None:
+                    template = frame[ry : ry + rh, rx : rx + rw].copy()
+
+            if frame_idx == args.init_frame:
+                bx, by, conf = float(rx), float(ry), 1.0
+            else:
+                # Try local search window first for speed/stability, fallback to full search region if low confidence
+                best = (0.0, 0.0, 0.0)
+                if args.search_margin > 0:
+                    lx0 = max(gx0, int(math.floor(last_x)) - args.search_margin)
+                    ly0 = max(gy0, int(math.floor(last_y)) - args.search_margin)
+                    lx1 = min(gx1, int(math.ceil(last_x)) + rw + args.search_margin)
+                    ly1 = min(gy1, int(math.ceil(last_y)) + rh + args.search_margin)
+                    if lx1 - lx0 >= rw and ly1 - ly0 >= rh:
+                        rx_rel, ry_rel, rconf = match_template_multichannel(frame[ly0:ly1, lx0:lx1], template)
+                        best = (lx0 + rx_rel, ly0 + ry_rel, rconf)
+
+                if best[2] < args.min_confidence:
+                    fx_rel, fy_rel, fconf = match_template_multichannel(frame[gy0:gy1, gx0:gx1], template)
+                    if fconf > best[2]:
+                        best = (gx0 + fx_rel, gy0 + fy_rel, fconf)
+
+                bx, by, conf = best
+
+            if conf >= args.min_confidence:
+                last_x, last_y = bx, by
+                dx = bx - origin_x
+                dy = by - origin_y
+                observations.append(
+                    {
+                        "frame": frame_idx,
+                        "tMs": 0.0,
+                        "x": round(bx, 2),
+                        "y": round(by, 2),
+                        "w": rw,
+                        "h": rh,
+                        "cx": round(bx + rw / 2.0, 2),
+                        "cy": round(by + rh / 2.0, 2),
+                        "dx": round(dx, 2),
+                        "dy": round(dy, 2),
+                        "confidence": round(conf, 4),
+                        "status": "tracked",
+                    }
+                )
+            else:
+                # Tracking interrupted: explicitly mark unknown with null coordinates, never zero-fill.
+                observations.append(
+                    {
+                        "frame": frame_idx,
+                        "tMs": 0.0,
+                        "x": None,
+                        "y": None,
+                        "w": None,
+                        "h": None,
+                        "cx": None,
+                        "cy": None,
+                        "dx": None,
+                        "dy": None,
+                        "confidence": round(conf, 4),
+                        "status": "unknown",
+                    }
+                )
+            frame_idx += 1
+    finally:
+        cap.release()
+
+    frame_count = len(observations)
+    if frame_count == 0:
+        sys.stderr.write(f"No frames decoded from video: {video_path}\n")
         return 1
 
     # Resolve real timestamps
@@ -320,7 +502,6 @@ def main() -> int:
         timestamp_source = "ffmpeg_pts"
     else:
         expected_dt = (1000.0 / nominal_fps) if nominal_fps > 0 else 40.0
-        # OpenCV CAP_PROP_POS_MSEC on some backends reports frame 0 as 0 or 1*dt, or resets at EOF
         raw0 = cv_pos_ms[0] if cv_pos_ms else 0.0
         for i, raw_t in enumerate(cv_pos_ms):
             t_rel = raw_t - raw0
@@ -333,90 +514,13 @@ def main() -> int:
                 timestamps_ms.append(round(timestamps_ms[-1] + expected_dt, 3))
                 timestamp_source = "opencv_pos_msec_with_eof_guard"
 
+    for i, t_ms in enumerate(timestamps_ms):
+        observations[i]["tMs"] = t_ms
+
     duration_ms = round(timestamps_ms[-1] - timestamps_ms[0], 3) if frame_count > 1 else 0.0
     measured_fps = round(((frame_count - 1) * 1000.0 / duration_ms), 3) if duration_ms > 0 else nominal_fps
     effective_fps = nominal_fps if nominal_fps > 0 else measured_fps
     dropped_frames = detect_dropped_frames(timestamps_ms, effective_fps)
-
-    # Global search bounds
-    if search_region is not None:
-        gx0 = max(0, search_region[0])
-        gy0 = max(0, search_region[1])
-        gx1 = min(width, search_region[0] + search_region[2])
-        gy1 = min(height, search_region[1] + search_region[3])
-    else:
-        gx0, gy0, gx1, gy1 = 0, 0, width, height
-
-    init_img = frames_bgr[args.init_frame]
-    template = init_img[ry : ry + rh, rx : rx + rw].copy()
-
-    last_x = float(rx)
-    last_y = float(ry)
-    origin_x = float(rx)
-    origin_y = float(ry)
-    observations: list[dict[str, Any]] = []
-
-    for i, frame in enumerate(frames_bgr):
-        t_ms = timestamps_ms[i]
-        if i == args.init_frame:
-            bx, by, conf = float(rx), float(ry), 1.0
-        else:
-            # Try local search window first for speed/stability, fallback to full search region if low confidence
-            best = (0.0, 0.0, 0.0)
-            if args.search_margin > 0:
-                lx0 = max(gx0, int(math.floor(last_x)) - args.search_margin)
-                ly0 = max(gy0, int(math.floor(last_y)) - args.search_margin)
-                lx1 = min(gx1, int(math.ceil(last_x)) + rw + args.search_margin)
-                ly1 = min(gy1, int(math.ceil(last_y)) + rh + args.search_margin)
-                if lx1 - lx0 >= rw and ly1 - ly0 >= rh:
-                    rx_rel, ry_rel, rconf = match_template_multichannel(frame[ly0:ly1, lx0:lx1], template)
-                    best = (lx0 + rx_rel, ly0 + ry_rel, rconf)
-
-            if best[2] < args.min_confidence:
-                fx_rel, fy_rel, fconf = match_template_multichannel(frame[gy0:gy1, gx0:gx1], template)
-                if fconf > best[2]:
-                    best = (gx0 + fx_rel, gy0 + fy_rel, fconf)
-
-            bx, by, conf = best
-
-        if conf >= args.min_confidence:
-            last_x, last_y = bx, by
-            dx = bx - origin_x
-            dy = by - origin_y
-            observations.append(
-                {
-                    "frame": i,
-                    "tMs": t_ms,
-                    "x": round(bx, 2),
-                    "y": round(by, 2),
-                    "w": rw,
-                    "h": rh,
-                    "cx": round(bx + rw / 2.0, 2),
-                    "cy": round(by + rh / 2.0, 2),
-                    "dx": round(dx, 2),
-                    "dy": round(dy, 2),
-                    "confidence": round(conf, 4),
-                    "status": "tracked",
-                }
-            )
-        else:
-            # Tracking interrupted: explicitly mark unknown with null coordinates, never zero-fill.
-            observations.append(
-                {
-                    "frame": i,
-                    "tMs": t_ms,
-                    "x": None,
-                    "y": None,
-                    "w": None,
-                    "h": None,
-                    "cx": None,
-                    "cy": None,
-                    "dx": None,
-                    "dy": None,
-                    "confidence": round(conf, 4),
-                    "status": "unknown",
-                }
-            )
 
     tracked_obs = [o for o in observations if o["status"] == "tracked"]
     unknown_obs = [o for o in observations if o["status"] != "tracked"]
@@ -429,15 +533,21 @@ def main() -> int:
     out_dir = Path(os.path.abspath(args.out))
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    elapsed_ms = round((time.perf_counter() - t_wall_start) * 1000.0, 1)
+    peak_mem_mb = get_peak_memory_mb()
+
     # 1. video-track.json (full structured output)
     video_track = {
         "kind": "video-track",
         "tracker": {
             "backend": "opencv-template-ncc-subpixel",
+            "decodeMode": "streaming-single-frame",
             "opencvVersion": cv2.__version__,
             "minConfidence": args.min_confidence,
             "searchRegion": {"x": gx0, "y": gy0, "w": gx1 - gx0, "h": gy1 - gy0},
             "searchMarginPx": args.search_margin,
+            "elapsedMs": elapsed_ms,
+            "peakMemoryMb": peak_mem_mb,
         },
         "coordinateSystem": {
             "origin": "top-left",
@@ -524,6 +634,11 @@ def main() -> int:
                     "seriesFile": str(series_path),
                     "selector": args.selector,
                     "prop": args.prop,
+                    "tracker": {
+                        "decodeMode": "streaming-single-frame",
+                        "elapsedMs": elapsed_ms,
+                        "peakMemoryMb": peak_mem_mb,
+                    },
                     "video": video_track["video"],
                     "summary": video_track["summary"],
                 },

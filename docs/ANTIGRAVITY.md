@@ -96,28 +96,29 @@ Write-Output $root
 | 同输入及延迟样例 | P0 通过 | `docs/fixtures/motion.html`（25 fps，1200 ms，31 帧）：① `same`（`--offset 0`）：`compared=31`，`meanMismatch=0`，`timingError={startS:0,endS:0,peakS:0,durationS:0}`，`pass={pixels:true,timing:true}`；② `late`（+120 ms，`--offset 0`）：`compared=31`，`meanMismatch=0.0208`，`timingError.startS=+0.12s`，`pass.timing=false`；③ `late`（自动对齐）：`offset=+3`，`compared=28`，`meanMismatch=0.0006`，`timingError.startS=0s`（原始延迟与对齐误差分离记录）；④ `filmstrip`/`compare` 均验证首末行画面、差异列红像素及显式冲突偏移隐藏旧差异；⑤ 含中文与空格的本地 `file://` 路径采集通过 |
 | Canvas / GL 输出 | P0 通过 | 新增本地 `docs/fixtures/canvas-gl.html`（WebGL2 + Canvas 2D），`--clock virtual --gl` 实测产出 `gl/gl.json`、`gl/draws.json`、`gl/summary.md`、`gl/shaders/p1.vert`、`gl/shaders/p1.frag`、`gl/canvas2d-c2.txt`、`gl-track.json`；`uProgress` 通道拟合 `linear`（RMSE < 0.02），`gl.ts compare` 0 failing，目录边界隔离验证通过 |
 | 跨平台 CI 矩阵 | 已配置（Linux 实跑待 GitHub Actions 触发） | 已新增 `.github/workflows/reanimate-regression.yml`（`ubuntu-latest` + `windows-latest`，无 API 密钥，全本地夹具）；本机仅实测 Windows，Linux 结果待 CI 运行确认（复跑命令：`bash skills/reanimate/scripts/setup.sh && node --test skills/reanimate/scripts/regression.test.mjs skills/reanimate/scripts/browser.test.mjs`） |
-| OpenCV 视频运动跟踪（P1） | P1 通过 | 新增可选模块 `track-video.ts` + `track_video.py`（OpenCV `5.0.0` + `numpy 2.4.4`，缺省依赖清晰报错不破坏主流程）。实测 `motion.html` 圆点视频（25 fps，31 帧，`timestampSource=ffmpeg_pts`，丢帧 `0`）：位移测量 `240.01 px`（误差 `0.01 px` ≤ 5 px），垂直漂移 `0.00 px`，起点 `200.0 ms`（误差 `0 ms`），终点 `840.0 ms`（误差 `+40 ms` / 1 帧，符合 25 fps 量化与 60 Hz rAF 起点对齐），平均置信度 `0.9478`；`easing.ts --series` 拟合 `linear`（RMSE `0.0221`），`--track --compare-track` 对比 DOM `track.json` 平均绝对误差 `1.74 px`。遮挡测试确认中断帧标记 `unknown` 与 `null`（绝不填零），丢帧间隔检测验证通过（`node --test skills/reanimate/scripts/track-video.test.mjs` **2/2 通过**）。相机运动与多目标跟踪列为后续扩展 |
-| HyperFrames 本地输出（P2） | P2 通过 | 新增可选模块 `hyperframes-export.ts`（不改动原有 CLI，不增加 `package.json` 必选依赖），并在 `docs/fixtures/hyperframes-dot/` 提供可编辑 HTML + GSAP 3.14.2 样例工程与第三方许可证声明（HyperFrames Apache-2.0 / GSAP Standard License / Reanimate MIT）。基于本地 `hyperframes 0.10.36` 离线实测（零上传、零付费接口，`hyperframes check --no-craft --no-contrast` 0 error / 0 warning，320×180 @ 25 fps，31 帧）：① **原色版**（`#182536` / `#ffba59`）：固定 `--offset 0` 像素差异 `0.61%`（PASS）、原始时序误差 `start 0s / end -0.04s`（PASS），自动对齐 `offset -1` 像素差异 `0.41%`；OpenCV 轨迹复测位移 `240.00 px`（误差 `-0.01 px`）、起止 `200–800 ms`（误差 `0 ms / 0 ms`）、拟合 `linear`（RMSE `0`），轨迹 PASS。② **换色版**（`#f8fafc` / `#2563eb`）：像素差异 `99.74%`（按预期 FAIL；且像素自动对齐会漂移至 `offset 9`），而 OpenCV 轨迹复测位移仍为 `240.00 px`（误差 `-0.01 px`）、起止 `200–800 ms`（误差 `0 ms / 0 ms`）、`linear`（RMSE `0`），轨迹 PASS——完整验证像素差异与轨迹差异分离报告（`node --test skills/reanimate/scripts/hyperframes-export.test.mjs` **2/2 通过**） |
+| OpenCV 视频运动跟踪（P1） | P1 通过（含 P0-B01 UTF-8 修复与流式解码优化） | `track_video.py` 入口显式将 `sys.stdout`/`sys.stderr` 重配置为 UTF-8，且 `track-video.ts` 注入 `PYTHONIOENCODING=utf-8` + `PYTHONUTF8=1`；新增强制 `PYTHONIOENCODING=cp1252` + `PYTHONUTF8=0` 中文空格路径回归测试通过。解码已改为单帧流式（`decodeMode=streaming-single-frame`，O(1) 帧内存），保留真实 `ffmpeg_pts` 时间戳。**30 秒 1080P（30 fps，900 帧）基准测试**（`node skills/reanimate/scripts/benchmark-1080p.mjs`）：端到端耗时 `11.49 s`（Python `11.20 s`），峰值内存 **`98.75 MiB`**（对比整段预加载估算 `5339.4 MiB` 降低 `54.1×`），位移误差 `-0.02 px`，900/900 帧全部跟踪成功，丢帧 `0`（`track-video.test.mjs` **3/3 通过**） |
+| HyperFrames 本地输出与轨迹验证（P2 + P0-B02） | P2 通过（含 8 组全自动闭环与双版本/离线验证） | 修复 `hyperframes-export.ts` 轨迹判定（新增纯函数模块 `trajectory-eval.ts`）：有 `--ref-track` 时按相同时间戳（`offset=0` 不偏移）对齐比较 X/Y/2D 的 `meanAbsDiff`（≤5%）、`maxAbsDiff`（≤10%）、归一化 RMSE（≤0.05）、有效覆盖率（≥95%）及缓动家族匹配（支持配置，静止/极短距离防除零）；无 `--ref-track` 时明确标记 `self-consistency-only`（`passReferenceMatch=null`，绝不报告参考匹配成功）。**人工参数测试**：原色/换色 + 无参考轨迹防护全部通过。**全自动 8 组闭环测试**（禁止 `--start-ms`/`--motion-duration-ms`/`--ease`）：Linear（`xMean 1.66px`, `nRMSE 0.0104`）、Ease-in（`1.96px`, `0.0148`）、Ease-out（`1.75px`, `0.0118`）、Ease-in-out（`1.70px`, `0.0117`）、换色同运动（像素 `99.80%` FAIL / 轨迹 `1.66px` PASS）全部 PASS；**二次加速 vs 匀速反例**（`xMax 73.19px`, `nRMSE 0.1656`, `ease-in → linear`）、**延迟 120ms**（`rawStartErr +0.12s`, `xMax 34.68px`, `autoOffset +2` 独立记录）与**跟踪中断**（`unknownFrames 6`, 覆盖率 `80.65%`）均按预期 FAIL。**版本兼容性**：全局 `0.10.36` 保持不变，隔离实测 `0.10.63` 全量 3/3 测试套件通过；阻断非回环 `fetch`/`net.Socket` + 禁用帧缓存实测确认 `gsap@3.14.2` 由 HyperFrames 内置 `dist/vendor/npm` 编译期直接内联，离线渲染通过（`dx=240.0 px`, `31/31` 帧） |
 
 ### 复跑命令汇总（仓库根目录）
 
 ```powershell
-# P0：Windows 幂等安装 + 纯函数/合成帧回归 + 真实浏览器/Canvas/GL 回归
+# P0：Windows 幂等安装 + 纯函数/合成帧/P0-B02 回归 + 真实浏览器/Canvas/GL 回归
 powershell -NoProfile -ExecutionPolicy Bypass -File .\skills\reanimate\scripts\setup.ps1
 node --test .\skills\reanimate\scripts\regression.test.mjs .\skills\reanimate\scripts\browser.test.mjs
 
-# P1：可选 OpenCV 单目标视频跟踪 + easing.ts 联调回归
+# P1：可选 OpenCV 流式跟踪 + 非 UTF-8 (CP1252) 回归 + 30s 1080P 内存峰值基准
 node --test .\skills\reanimate\scripts\track-video.test.mjs
+node .\skills\reanimate\scripts\benchmark-1080p.mjs
 
-# P2：本地 HyperFrames 离线生成、渲染、像素/轨迹分离验证（含换色复测）
+# P2：本地 HyperFrames 人工参数对照 + 全自动 8 组闭环 + 像素/轨迹分离验证
 node --test .\skills\reanimate\scripts\hyperframes-export.test.mjs
 ```
 
 ### 已知遗留项
 
-1. **Linux 真机复跑**：已配置 `.github/workflows/reanimate-regression.yml` 双平台（`ubuntu-latest` + `windows-latest`）CI 矩阵覆盖 P0/P1；本机仅实测 Windows 10，Linux 实跑结果待 CI 触发确认（P2 在 CI 中不强制安装 HyperFrames，保持本地可选模块定位）。
-2. **P1 扩展范围**：当前完成单目标、指定区域、置信度、真实时间戳、丢帧检测及中断标 `unknown`/`null`；**相机全局运动补偿**与**多目标跟踪**按方案留作后续独立里程碑测试。
-3. **HyperFrames 版本提示**：本机实测版本为 `0.10.36`（CLI 提示存在较新版本 `0.10.63`），当前优先沿用本机已安装版本完成离线验收。
-4. **Windows `bun.sh/install.ps1` 与 PowerShell 5.1**：官方 Bun 安装脚本在 PS 5.1 下调用 `.NET` 三参数 `ExtractToDirectory` 会报错，已通过解压安装至 `%USERPROFILE%\.bun\bin`；`setup.ps1` 已专门规避 PS 5.1 的原生命令双引号剥离与管道提前中断退出码问题。
+1. **P1 扩展范围**：当前完成单目标、指定区域、置信度、真实时间戳、丢帧检测、流式解码及中断标 `unknown`/`null`；**相机全局运动补偿**与**多目标跟踪**按方案留作后续独立里程碑测试。
+2. **HyperFrames 裸浏览器打开场景**：在 `hyperframes render` / `hyperframes check` 下 `gsap@3.14.2` 由 CLI 编译期自动从内置 `dist/vendor/npm` 离线内联（零外网、零缓存依赖）；若脱离 HyperFrames 直接用普通浏览器双击打开生成工程中的 `index.html`，则仍需外网或手工替换为本地 `gsap.min.js`。
+3. **CI 范围边界**：GitHub Actions 双平台矩阵（`ubuntu-latest` + `windows-latest`）自动运行 P0（含 P0-B02 轨迹核心单元测试）与 P1（含 P0-B01 非 UTF-8 回归），P2 HyperFrames 真机渲染测试与 30s 1080P 基准保持本地可选模块执行（不向 CI 强制安装 HyperFrames）。
+4. **Windows `bun.sh/install.ps1` 与 PowerShell 5.1**：官方 Bun 安装脚本在 PS 5.1 下调用 `.NET` 三参数 `ExtractToDirectory` 会报错，需使用 PS 7+ 或手动解压至 `%USERPROFILE%\.bun\bin`；`setup.ps1` 已完全兼容 PS 5.1 与 PS 7+。
 
 提交精简结论、可重复命令及自制样例。大体积帧目录、私有素材、浏览器缓存和本机绝对路径留在本地。若某阶段失败，记录最小复现、失败证据与下一步。

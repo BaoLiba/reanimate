@@ -91,6 +91,7 @@ const EASINGS: Record<string, (t: number) => number> = {
   "cubic-bezier(0.76,0,0.24,1) easeInOutQuart": bez(0.76, 0, 0.24, 1),
   "cubic-bezier(0.45,0,0.55,1) easeInOutQuad": bez(0.45, 0, 0.55, 1),
   "cubic-bezier(0.32,0,0.67,0) easeInCubic": bez(0.32, 0, 0.67, 0),
+  "cubic-bezier(0.11,0,0.5,0) easeInQuad": bez(0.11, 0, 0.5, 0),
   "cubic-bezier(0.7,0,0.84,0) easeInExpo": bez(0.7, 0, 0.84, 0),
   "cubic-bezier(0.34,1.56,0.64,1) easeOutBack": bez(0.34, 1.56, 0.64, 1),
   "cubic-bezier(0.68,-0.6,0.32,1.6) easeInOutBack": bez(0.68, -0.6, 0.32, 1.6),

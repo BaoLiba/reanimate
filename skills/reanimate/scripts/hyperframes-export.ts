@@ -1,20 +1,28 @@
 // Optional P2 module: export verified Reanimate motion parameters to an editable local
 // HyperFrames HTML + GSAP timeline project, render locally (no cloud upload, no paid APIs),
-// extract frames, and report pixel diff, raw trigger delay, aligned error, and trajectory diff separately.
+// extract frames, and report pixel diff, raw trigger delay, aligned error, and reference-aligned
+// trajectory diff (X, Y, 2D, coverage, easing family) separately.
 //
 // Usage:
 //   bun hyperframes-export.ts generate --out <project-dir> [--video-track <video-track.json>] [--track <track.json>] [options]
 //   bun hyperframes-export.ts verify --project <project-dir> --ref-frames <dir> --out <verify-dir> [options]
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { abs, ensureDir, num, parseArgs, readJson, SCRIPTS_DIR, usage, writeJson } from "./lib.ts";
+import {
+  DEFAULT_TRAJECTORY_THRESHOLDS,
+  evaluateTrajectoryAgainstReference,
+  extractTrackPoints,
+  fitMotionCurveFromPoints,
+  type TrajectoryThresholds,
+} from "./trajectory-eval.ts";
 
 const HELP = `
 hyperframes-export.ts — local HyperFrames HTML + GSAP generator and verification runner (optional P2 module).
 
   bun hyperframes-export.ts generate --out <project-dir> [options]
-    --video-track FILE      read resolution, fps, ROI, displacement & motionWindow from P1 video-track.json
+    --video-track FILE      auto-read resolution, fps, ROI, and jointly fit start/duration/easing from P1 video-track.json
     --track FILE            optional capture.ts / P1 track.json (with --selector, default "#dot")
     --easing-json FILE      optional JSON output from easing.ts
     --selector CSS          selector to read from --track, default "#dot"
@@ -22,45 +30,56 @@ hyperframes-export.ts — local HyperFrames HTML + GSAP generator and verificati
     --height N              canvas height px (default from video-track, else 180)
     --fps N                 frame rate (default from video-track, else 25)
     --duration-ms MS        total composition duration ms (default from video-track, else 1240)
-    --start-ms MS           motion start delay ms (default from video-track/track, else 200)
-    --motion-duration-ms MS motion duration ms (default from video-track/track, else 600)
+    --start-ms MS           manual override for motion start delay ms (omit for automatic fitting)
+    --motion-duration-ms MS manual override for motion duration ms (omit for automatic fitting)
     --x PX                  initial dot left px (default from ROI/track, else 20)
     --y PX                  initial dot top px (default from ROI/track, else 70)
     --size PX               dot diameter px (default from ROI/track, else 40)
     --dx PX                 horizontal travel px (default from video-track/track, else 240)
     --dy PX                 vertical travel px (default from video-track/track, else 0)
-    --ease NAME             measured or GSAP easing name (default from easing-json, else "linear")
+    --ease NAME             manual override for easing name (omit for automatic fitting)
     --bg HEX                background color, default "#182536"
     --color HEX             dot color, default "#ffba59"
     --source-note TEXT      provenance note recorded in motion-manifest.json
 
   bun hyperframes-export.ts verify --project <project-dir> --ref-frames <dir> --out <verify-dir> [options]
-    --ref-track FILE        optional reference track.json for trajectory comparison
+    --ref-track FILE        reference track.json (REQUIRED for reference trajectory match; without it, marks self-consistency-only)
+    --selector CSS          tracked selector name, default "#dot"
     --recolor-color HEX     also re-render a color-replaced variant and re-test trajectory vs pixel diff
     --recolor-bg HEX        optional background color for the recolored variant
     --hyperframes BIN       explicit path to hyperframes CLI or hyperframes.mjs
     --skip-check            skip hyperframes check/lint preflight
     --workers N             local render workers, default 1
+    --max-mean-ratio R      max meanAbsDiff / distance ratio, default 0.05 (5%)
+    --max-abs-ratio R       max maxAbsDiff / distance ratio, default 0.10 (10%)
+    --max-nrmse R           max normalized RMSE, default 0.05
+    --min-coverage R        min valid trajectory coverage, default 0.95 (95%)
+    --static-mean-px PX     mean absolute error tolerance for static/short axes, default 2
+    --static-max-px PX      max absolute error tolerance for static/short axes, default 4
+    --min-motion-px PX      minimum distance to classify an axis as moving, default 10
 
 Requires a local installation of HyperFrames CLI (no cloud upload, no paid APIs).
 `;
 
 export function mapEasingToGsap(name: string): string {
   const s = name.trim().toLowerCase();
-  if (!s || s === "linear" || s === "none") return "none";
+  if (!s || s === "linear" || s === "none" || s === "static") return "none";
   if (s.includes("easeoutexpo") || s.includes("'expo'")) return "expo.out";
   if (s.includes("easeinexpo")) return "expo.in";
   if (s.includes("easeinoutexpo")) return "expo.inOut";
   if (s.includes("easeoutquint")) return "power4.out";
+  if (s.includes("easeinquint")) return "power4.in";
   if (s.includes("easeinoutquint")) return "power4.inOut";
   if (s.includes("easeoutquart")) return "power3.out";
+  if (s.includes("easeinquart")) return "power3.in";
   if (s.includes("easeinoutquart")) return "power3.inOut";
   if (s.includes("easeoutcubic")) return "power2.out";
   if (s.includes("easeincubic")) return "power2.in";
-  if (s.includes("easeinoutcubic") || s.includes("power3.inout")) return "power3.inOut";
+  if (s.includes("easeinoutcubic")) return "power2.inOut";
+  if (s.includes("power3.inout")) return "power3.inOut";
   if (s.includes("easeoutquad") || s === "ease-out") return "power1.out";
+  if (s.includes("easeinquad") || s === "ease-in") return "power1.in";
   if (s.includes("easeinoutquad") || s === "ease-in-out" || s === "ease") return "power1.inOut";
-  if (s === "ease-in") return "power1.in";
   if (s.includes("easeoutback")) return "back.out(1.7)";
   if (s.includes("easeinoutback")) return "back.inOut(1.7)";
   if (s.includes("easeoutcirc")) return "circ.out";
@@ -128,6 +147,7 @@ export interface MotionSpec {
   easing: { measured: string; gsap: string; rmse?: number | null };
   theme: { background: string; dotColor: string };
   provenance: {
+    mode: "automatic" | "manual-override";
     sourceNote: string;
     videoTrack?: string;
     track?: string;
@@ -158,7 +178,7 @@ export function renderCompositionHtml(spec: MotionSpec): string {
     motionDurS,
   });
 
-  // Note: GSAP 3.14.2 is served locally offline by HyperFrames' vendored npm cache.
+  // Note: GSAP 3.14.2 is served locally offline by HyperFrames' vendored npm bundle (bundledScripts.ts).
   // No initial CSS transform is placed on #dot to comply with HyperFrames gsap_css_transform_conflict lint rule.
   return `<!doctype html>
 <html lang="zh-CN">
@@ -277,7 +297,7 @@ export function writeHyperframesProject(outDir: string, spec: MotionSpec) {
       `- Motion: start ${spec.startMs} ms → end ${spec.endMs} ms (duration ${spec.motionDurationMs} ms), displacement (${spec.displacement.dx}, ${spec.displacement.dy}) px`,
       `- Easing: measured \`${spec.easing.measured}\` → GSAP \`${spec.easing.gsap}\``,
       `- Theme: background \`${spec.theme.background}\`, dot \`${spec.theme.dotColor}\` (editable in \`index.html\` CSS variables or via \`hyperframes render --variables\`)`,
-      `- Provenance: ${spec.provenance.sourceNote}`,
+      `- Provenance (${spec.provenance.mode}): ${spec.provenance.sourceNote}`,
       ``,
       `## Local Render (Offline, No Upload)`,
       ``,
@@ -310,7 +330,7 @@ function buildSpecFromArgs(a: Record<string, any>): MotionSpec {
   let displacement = { dx: 240, dy: 0 };
   let measuredEasing = "linear";
   let easingRmse: number | null = null;
-  let sourceParts: string[] = [];
+  const sourceParts: string[] = [];
 
   if (a["video-track"]) {
     const vt = readJson(abs(String(a["video-track"])));
@@ -321,15 +341,27 @@ function buildSpecFromArgs(a: Record<string, any>): MotionSpec {
       totalDurationMs = Math.round((vt.video.frameCount / fps) * 1000);
     }
     if (vt.roi) initial = { x: vt.roi.x, y: vt.roi.y, w: vt.roi.w, h: vt.roi.h };
-    if (vt.summary?.displacement) {
+    const obsPoints = (vt.observations ?? []).map((o: any) => ({
+      t: Number(o.tMs),
+      x: o.status === "tracked" && typeof o.x === "number" ? o.x : null,
+      y: o.status === "tracked" && typeof o.y === "number" ? o.y : null,
+    }));
+    const fit = fitMotionCurveFromPoints(obsPoints);
+    if (!fit.isStatic) {
+      startMs = fit.startMs;
+      motionDurationMs = fit.durationMs;
+      displacement = { dx: fit.dx, dy: fit.dy };
+      measuredEasing = fit.easingName;
+      easingRmse = fit.rmse;
+    } else if (vt.summary?.displacement) {
       displacement = {
         dx: +Number(vt.summary.displacement.dx).toFixed(2),
         dy: +Number(vt.summary.displacement.dy).toFixed(2),
       };
-    }
-    if (vt.summary?.motionWindow?.startMs != null && vt.summary?.motionWindow?.endMs != null) {
-      startMs = Math.round(vt.summary.motionWindow.startMs);
-      motionDurationMs = Math.max(40, Math.round(vt.summary.motionWindow.endMs - vt.summary.motionWindow.startMs));
+      startMs = 0;
+      motionDurationMs = 0;
+      measuredEasing = "static";
+      easingRmse = 0;
     }
     sourceParts.push(`video-track:${a["video-track"]}`);
   }
@@ -340,21 +372,14 @@ function buildSpecFromArgs(a: Record<string, any>): MotionSpec {
     const samples = (tr.samples ?? []).filter((s: any) => s.els?.[sel]);
     if (samples.length >= 2) {
       const first = samples[0].els[sel];
-      const last = samples[samples.length - 1].els[sel];
       initial = { x: Math.round(first.x), y: Math.round(first.y), w: Math.round(first.w), h: Math.round(first.h) };
-      displacement = { dx: +(last.x - first.x).toFixed(2), dy: +(last.y - first.y).toFixed(2) };
-      const eps = 0.5;
-      const movedIdx = samples.findIndex((s: any) => Math.hypot(s.els[sel].x - first.x, s.els[sel].y - first.y) > eps);
-      let settledIdx = samples.length - 1;
-      for (let i = samples.length - 2; i >= 0; i--) {
-        if (Math.hypot(samples[i].els[sel].x - last.x, samples[i].els[sel].y - last.y) > eps) {
-          settledIdx = Math.min(samples.length - 1, i + 1);
-          break;
-        }
-      }
-      if (movedIdx > 0) {
-        startMs = Math.round(samples[movedIdx - 1].t);
-        motionDurationMs = Math.max(40, Math.round(samples[settledIdx].t - samples[movedIdx - 1].t));
+      const fit = fitMotionCurveFromPoints(extractTrackPoints(tr, sel));
+      if (!fit.isStatic) {
+        startMs = fit.startMs;
+        motionDurationMs = fit.durationMs;
+        displacement = { dx: fit.dx, dy: fit.dy };
+        measuredEasing = fit.easingName;
+        easingRmse = fit.rmse;
       }
       sourceParts.push(`track:${a.track}(${sel})`);
     }
@@ -366,8 +391,8 @@ function buildSpecFromArgs(a: Record<string, any>): MotionSpec {
       measuredEasing = String(ej.bestFits[0].name);
       easingRmse = ej.bestFits[0].rmse ?? null;
     }
-    if (ej.delayMs !== undefined) startMs = Math.round(Number(ej.delayMs));
-    if (ej.bestFits?.[0]?.durationMs !== undefined) motionDurationMs = Math.round(Number(ej.bestFits[0].durationMs));
+    if (ej.delayMs !== undefined && !a["video-track"]) startMs = Math.round(Number(ej.delayMs));
+    if (ej.bestFits?.[0]?.durationMs !== undefined && !a["video-track"]) motionDurationMs = Math.round(Number(ej.bestFits[0].durationMs));
     sourceParts.push(`easing:${a["easing-json"]}`);
   }
 
@@ -399,6 +424,8 @@ function buildSpecFromArgs(a: Record<string, any>): MotionSpec {
 
   const bg = String(a.bg || "#182536");
   const dotColor = String(a.color || "#ffba59");
+  const manualTimingOrCurve = overrides.some((f) => f === "start-ms" || f === "motion-duration-ms" || f === "ease");
+  const mode: "automatic" | "manual-override" = sourceParts.length > 0 && !manualTimingOrCurve ? "automatic" : "manual-override";
   const sourceNote = String(a["source-note"] || (sourceParts.length ? sourceParts.join(" + ") : "cli-explicit"));
 
   return {
@@ -415,6 +442,7 @@ function buildSpecFromArgs(a: Record<string, any>): MotionSpec {
     easing: { measured: measuredEasing, gsap: mapEasingToGsap(measuredEasing), rmse: easingRmse },
     theme: { background: bg, dotColor },
     provenance: {
+      mode,
       sourceNote,
       videoTrack: a["video-track"] ? String(a["video-track"]) : undefined,
       track: a.track ? String(a.track) : undefined,
@@ -437,11 +465,13 @@ function evaluateVariant(opts: {
   manifest: any;
   refFrames: string;
   refTrack?: string;
+  selector: string;
   outDir: string;
   hf: { cmd: string; prefix: string[]; version: string };
   bun: string;
   workers: number;
   skipCheck: boolean;
+  thresholds: TrajectoryThresholds;
   variables?: Record<string, any>;
 }) {
   ensureDir(opts.outDir);
@@ -453,7 +483,7 @@ function evaluateVariant(opts: {
   const expectedEndMs = opts.manifest.motion.endMs;
 
   // 1. Preflight check (local lint + runtime validation)
-  let checkPassed = true;
+  const checkPassed = true;
   if (!opts.skipCheck) {
     runCommandOrThrow(
       opts.hf.cmd,
@@ -520,14 +550,15 @@ function evaluateVariant(opts: {
       "--in", videoPath,
       "--roi", `${roi.x},${roi.y},${roi.w},${roi.h}`,
       "--out", trackDir,
-      "--selector", "#dot",
+      "--selector", opts.selector,
       "--prop", "x",
     ],
     opts.outDir,
     `track-video.ts (${opts.name})`
   );
   const vt = readJson(join(trackDir, "video-track.json"));
-  const easeArgs = [join(SCRIPTS_DIR, "easing.ts"), "--track", join(trackDir, "track.json"), "--selector", "#dot", "--prop", "x"];
+  const cloneTrackJson = readJson(join(trackDir, "track.json"));
+  const easeArgs = [join(SCRIPTS_DIR, "easing.ts"), "--track", join(trackDir, "track.json"), "--selector", opts.selector, "--prop", "x"];
   if (opts.refTrack) easeArgs.push("--compare-track", opts.refTrack);
   const easeStdout = runCommandOrThrow(opts.bun, easeArgs, opts.outDir, `easing.ts (${opts.name})`);
   const easingEval = JSON.parse(easeStdout);
@@ -537,13 +568,44 @@ function evaluateVariant(opts: {
   const startErrMs = vt.summary.motionWindow.startMs != null ? +(vt.summary.motionWindow.startMs - expectedStartMs).toFixed(1) : null;
   const endErrMs = vt.summary.motionWindow.endMs != null ? +(vt.summary.motionWindow.endMs - expectedEndMs).toFixed(1) : null;
   const frameMs = 1000 / fps;
-  const trajectoryPass =
-    vt.summary.unknownFrames === 0 &&
-    Math.abs(dxErrPx) <= 5 &&
-    Math.abs(dyErrPx) <= 5 &&
-    startErrMs !== null && Math.abs(startErrMs) <= frameMs &&
-    endErrMs !== null && Math.abs(endErrMs) <= frameMs &&
-    easingEval.bestFits?.[0]?.rmse < 0.05;
+  const cloneFit = fitMotionCurveFromPoints(extractTrackPoints(cloneTrackJson, opts.selector), opts.thresholds.minMotionDistancePx);
+  const fitRmse = Math.min(cloneFit.rmse, easingEval.bestFits?.[0]?.rmse ?? Infinity);
+
+  const passSelfConsistency =
+    vt.summary.trackingRatio >= opts.thresholds.minCoverage &&
+    Math.abs(dxErrPx) <= Math.max(5, Math.abs(expectedDx) * opts.thresholds.maxAbsRatio) &&
+    Math.abs(dyErrPx) <= Math.max(5, Math.abs(expectedDy) * opts.thresholds.maxAbsRatio) &&
+    (cloneFit.isStatic || (
+      Math.abs(cloneFit.startMs - expectedStartMs) <= frameMs * 2 &&
+      Math.abs(cloneFit.endMs - expectedEndMs) <= frameMs * 2 &&
+      fitRmse < 0.05
+    ));
+
+  // 6. Reference-aligned trajectory comparison (P0-B02):
+  // If --ref-track is provided, compare actual X/Y/2D trajectories at exact timestamp t (offset=0),
+  // valid coverage, normalized RMSE, and easing family. Without --ref-track, mark self-consistency-only.
+  let referenceComparison = null;
+  let verificationMode: "reference-trajectory-match" | "self-consistency-only" = "self-consistency-only";
+  let referenceMatchStatus: "pass" | "fail" | "unverified_no_ref_track" = "unverified_no_ref_track";
+  let passReferenceMatch: boolean | null = null;
+  let passTrajectory: boolean | null = null;
+  let failReasons: string[] = [];
+
+  if (opts.refTrack) {
+    verificationMode = "reference-trajectory-match";
+    const refTrackJson = readJson(opts.refTrack);
+    referenceComparison = evaluateTrajectoryAgainstReference(
+      extractTrackPoints(cloneTrackJson, opts.selector),
+      extractTrackPoints(refTrackJson, opts.selector),
+      opts.thresholds
+    );
+    passReferenceMatch = referenceComparison.passReferenceMatch;
+    referenceMatchStatus = passReferenceMatch ? "pass" : "fail";
+    passTrajectory = passReferenceMatch;
+    failReasons = referenceComparison.failReasons;
+  } else {
+    failReasons = ["no --ref-track provided: verified manifest self-consistency only (reference match unverified)"];
+  }
 
   return {
     variant: opts.name,
@@ -572,6 +634,8 @@ function evaluateVariant(opts: {
       },
     },
     trajectoryComparison: {
+      verificationMode,
+      referenceMatchStatus,
       trackedFrames: vt.summary.trackedFrames,
       unknownFrames: vt.summary.unknownFrames,
       meanConfidence: vt.summary.meanTrackedConfidence,
@@ -580,8 +644,20 @@ function evaluateVariant(opts: {
       motionWindowMs: vt.summary.motionWindow,
       timingErrorMs: { start: startErrMs, end: endErrMs },
       bestFitEasing: easingEval.bestFits?.[0] ?? null,
+      jointFit: {
+        easingName: cloneFit.easingName,
+        gsapEase: cloneFit.gsapEase,
+        family: cloneFit.family,
+        startMs: cloneFit.startMs,
+        durationMs: cloneFit.durationMs,
+        rmse: cloneFit.rmse,
+      },
       compareToRefTrack: easingEval.compare ?? null,
-      passTrajectory: trajectoryPass,
+      referenceComparison,
+      passSelfConsistency,
+      passReferenceMatch,
+      passTrajectory,
+      failReasons,
     },
   };
 }
@@ -602,6 +678,7 @@ if (import.meta.main) {
     const projectDir = abs(String(a.project));
     const refFrames = abs(String(a["ref-frames"]));
     const refTrack = a["ref-track"] ? abs(String(a["ref-track"])) : undefined;
+    const selector = String(a.selector || "#dot");
     const outDir = ensureDir(abs(String(a.out)));
     const manifestPath = join(projectDir, "motion-manifest.json");
     if (!existsSync(manifestPath)) throw new Error(`motion-manifest.json missing in ${projectDir}`);
@@ -611,17 +688,30 @@ if (import.meta.main) {
     const workers = num(a.workers, 1);
     const skipCheck = !!a["skip-check"];
 
+    const thresholds: TrajectoryThresholds = {
+      maxMeanAbsRatio: num(a["max-mean-ratio"], DEFAULT_TRAJECTORY_THRESHOLDS.maxMeanAbsRatio),
+      maxAbsRatio: num(a["max-abs-ratio"], DEFAULT_TRAJECTORY_THRESHOLDS.maxAbsRatio),
+      maxNormalizedRmse: num(a["max-nrmse"], DEFAULT_TRAJECTORY_THRESHOLDS.maxNormalizedRmse),
+      minCoverage: num(a["min-coverage"], DEFAULT_TRAJECTORY_THRESHOLDS.minCoverage),
+      minMotionDistancePx: num(a["min-motion-px"], DEFAULT_TRAJECTORY_THRESHOLDS.minMotionDistancePx),
+      staticMeanAbsPx: num(a["static-mean-px"], DEFAULT_TRAJECTORY_THRESHOLDS.staticMeanAbsPx),
+      staticMaxAbsPx: num(a["static-max-px"], DEFAULT_TRAJECTORY_THRESHOLDS.staticMaxAbsPx),
+      requireEasingFamilyMatch: a["require-easing-family-match"] === "false" ? false : DEFAULT_TRAJECTORY_THRESHOLDS.requireEasingFamilyMatch,
+    };
+
     const baseline = evaluateVariant({
       name: "original",
       projectDir,
       manifest,
       refFrames,
       refTrack,
+      selector,
       outDir: join(outDir, "original"),
       hf,
       bun,
       workers,
       skipCheck,
+      thresholds,
     });
 
     const variants = [baseline];
@@ -641,22 +731,25 @@ if (import.meta.main) {
           manifest,
           refFrames,
           refTrack,
+          selector,
           outDir: join(outDir, "recolored"),
           hf,
           bun,
           workers,
-          skipCheck: true, // same HTML already passed check
+          skipCheck: true,
+          thresholds,
           variables: recoloredVars,
         })
       );
     }
 
     const summaryReport = {
-      schema: "reanimate.hyperframes.verification.v1",
+      schema: "reanimate.hyperframes.verification.v2",
       hyperframesVersion: hf.version,
       inputResolution: manifest.inputResolution,
       timebase: manifest.timebase,
       provenance: manifest.provenance,
+      thresholds,
       variants,
     };
     writeJson(join(outDir, "verification-report.json"), summaryReport);
@@ -666,17 +759,25 @@ if (import.meta.main) {
       ``,
       `- HyperFrames CLI: \`${hf.version}\` (local offline render, no upload)`,
       `- Resolution & Timebase: ${manifest.inputResolution.width}x${manifest.inputResolution.height} @ ${manifest.timebase.fps} fps (${manifest.timebase.totalDurationMs} ms)`,
-      `- Provenance: ${manifest.provenance.sourceNote}`,
+      `- Provenance (${manifest.provenance.mode ?? "manual-override"}): ${manifest.provenance.sourceNote}`,
       ``,
-      `## Pixel Diff vs Trajectory Diff (Separated)`,
+      `## Pixel Diff vs Reference Trajectory Diff (Separated)`,
       ``,
-      `| Variant | Theme (bg / dot) | Raw Offset=0 Pixel Mismatch | Raw Timing Err (start/end) | Auto-Align Offset & Mismatch | Tracked Displacement (err) | Trajectory Timing Err (start/end) | Easing Fit (RMSE) | Trajectory Pass |`,
-      `|---|---|---|---|---|---|---|---|---|`,
+      `| Variant | Theme (bg / dot) | Raw Offset=0 Pixel Mismatch | Raw Timing Err (start/end) | Auto-Align Offset & Mismatch | Ref Trajectory X/Y mean & max (px) | nRMSE (X/Y) | Coverage | Easing (ref → clone) | Trajectory Verdict |`,
+      `|---|---|---|---|---|---|---|---|---|---|`,
       ...variants.map((v) => {
         const raw = v.pixelComparison.rawOffset0;
         const auto = v.pixelComparison.autoAligned;
         const trk = v.trajectoryComparison;
-        return `| ${v.variant} | \`${v.theme.background}\` / \`${v.theme.dotColor}\` | ${(raw.meanMismatch * 100).toFixed(2)}% (${raw.passPixels ? "PASS" : "FAIL"}) | ${raw.timingErrorS.startS}s / ${raw.timingErrorS.endS}s (${raw.passTiming ? "PASS" : "FAIL"}) | offset ${auto.offset}, ${(auto.meanMismatch * 100).toFixed(2)}% | ${trk.displacementPx.dx}px (${trk.displacementErrorPx.dx >= 0 ? "+" : ""}${trk.displacementErrorPx.dx}px) | ${trk.timingErrorMs.start}ms / ${trk.timingErrorMs.end}ms | ${trk.bestFitEasing?.name ?? "?"} (${trk.bestFitEasing?.rmse ?? "?"}) | ${trk.passTrajectory ? "PASS" : "FAIL"} |`;
+        const rc = trk.referenceComparison;
+        const xyErr = rc ? `X:${rc.x.meanAbsDiffPx}/${rc.x.maxAbsDiffPx}, Y:${rc.y.meanAbsDiffPx}/${rc.y.maxAbsDiffPx}` : "N/A (no ref-track)";
+        const nrmse = rc ? `${rc.x.normalizedRmse} / ${rc.y.normalizedRmse}` : "N/A";
+        const cov = rc ? `${(rc.validCoverage * 100).toFixed(1)}%` : `${((trk.trackedFrames / Math.max(1, v.framesRendered)) * 100).toFixed(1)}%`;
+        const easeCol = rc ? `${rc.easing.reference.family} → ${rc.easing.clone.family}` : `self:${trk.jointFit.family}`;
+        const verdict = trk.verificationMode === "self-consistency-only"
+          ? `SELF-ONLY (${trk.passSelfConsistency ? "self-ok" : "self-fail"}, ref unverified)`
+          : (trk.passTrajectory ? "PASS" : `FAIL (${trk.failReasons.join("; ")})`);
+        return `| ${v.variant} | \`${v.theme.background}\` / \`${v.theme.dotColor}\` | ${(raw.meanMismatch * 100).toFixed(2)}% (${raw.passPixels ? "PASS" : "FAIL"}) | ${raw.timingErrorS.startS}s / ${raw.timingErrorS.endS}s (${raw.passTiming ? "PASS" : "FAIL"}) | offset ${auto.offset}, ${(auto.meanMismatch * 100).toFixed(2)}% | ${xyErr} | ${nrmse} | ${cov} | ${easeCol} | ${verdict} |`;
       }),
       ``,
     ];
