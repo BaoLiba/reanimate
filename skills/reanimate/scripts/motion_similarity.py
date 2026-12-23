@@ -285,10 +285,12 @@ class SimilarityTargetModel:
 
         if self.has_strong_inner_texture:
             gn_border = np.ones((self.gh, self.gw), dtype=np.float32)
-            gn_border[:inner_margin, :] = 0.0
-            gn_border[-inner_margin:, :] = 0.0
-            gn_border[:, :inner_margin] = 0.0
-            gn_border[:, -inner_margin:] = 0.0
+            # Zero only the outermost 1-px border (avoids yuv420p 2x2 chroma bleed while
+            # preserving row/col 1 edge leverage for small 1-3% oscillations!)
+            gn_border[0, :] = 0.0
+            gn_border[-1, :] = 0.0
+            gn_border[:, 0] = 0.0
+            gn_border[:, -1] = 0.0
             self.gn_weight_mask = self.weight_mask * gn_border
         else:
             self.gn_weight_mask = self.weight_mask.copy()

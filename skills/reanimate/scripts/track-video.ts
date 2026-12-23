@@ -77,6 +77,7 @@ if (useMotionScene) {
   if (a.space) pyArgs.push("--space", String(a.space));
   if (a.motion) pyArgs.push("--motion", String(a.motion));
   if (a.camera) pyArgs.push("--camera", String(a.camera));
+  if (a["camera-compare-out"]) pyArgs.push("--camera-compare-out", abs(String(a["camera-compare-out"])));
   if (a["min-confidence"] !== undefined) pyArgs.push("--min-confidence", String(a["min-confidence"]));
   if (a["no-detect-shots"]) pyArgs.push("--no-detect-shots");
   if (a["min-shot-frames"] !== undefined) pyArgs.push("--min-shot-frames", String(a["min-shot-frames"]));

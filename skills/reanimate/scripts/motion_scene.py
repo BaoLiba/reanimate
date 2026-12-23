@@ -56,6 +56,12 @@ from motion_similarity import (  # type: ignore
     track_target_on_frame,
 )
 from motion_curves import analyze_button_press, fit_target_curves  # type: ignore
+from motion_camera import (  # type: ignore
+    classify_target_space,
+    estimate_shot_cameras,
+    invert_camera_pose,
+    render_camera_side_by_side,
+)
 
 MOTION_SCENE_SCHEMA = "reanimate.motion-scene.v1"
 
@@ -468,6 +474,7 @@ def main() -> int:
     parser.add_argument("--space", default=None, choices=["auto", "screen", "world"], help="Optional space override")
     parser.add_argument("--motion", default="similarity", choices=["similarity", "translation"], help="Motion model")
     parser.add_argument("--camera", default="auto", choices=["auto", "off", "on"], help="Camera compensation mode")
+    parser.add_argument("--camera-compare-out", default=None, help="Optional path to write side-by-side OFF vs ON camera comparison MP4")
     parser.add_argument("--min-confidence", type=float, default=0.62, help="Minimum confidence [0..1] to accept observation")
     parser.add_argument("--no-detect-shots", action="store_true", help="Disable automatic shot boundary detection")
     parser.add_argument("--min-shot-frames", type=int, default=6, help="Minimum frames between consecutive shot cuts")
@@ -543,7 +550,8 @@ def main() -> int:
         )
 
     # Track each target (P4-6 will upgrade multi-target to unified 1-to-1 associated single-pass decoding)
-    target_outputs: dict[str, dict[str, Any]] = {}
+    raw_obs_by_id: dict[str, list[dict[str, Any]]] = {}
+    target_boxes_by_frame: dict[int, list[tuple[float, float, float, float]]] = {}
     for model in models:
         obs_list = _track_single_target_pass(
             video_path=video_path,
@@ -552,7 +560,89 @@ def main() -> int:
             timestamps_ms=timestamps_ms,
             min_confidence=args.min_confidence,
         )
-        # Active shot summary
+        raw_obs_by_id[model.id] = obs_list
+        # Record per-frame bounding boxes for camera foreground exclusion mask
+        for o in obs_list:
+            if o["status"] == "tracked" and o["screen"] is not None:
+                sc = float(o["screen"]["scale"])
+                rad = math.hypot(model.w * 0.5, model.h * 0.5) * sc
+                cx, cy = float(o["screen"]["x"]), float(o["screen"]["y"])
+                target_boxes_by_frame.setdefault(int(o["frame"]), []).append((cx - rad, cy - rad, cx + rad, cy + rad))
+            elif o["frame"] == model.init_frame:
+                rx, ry, rw, rh = model.roi
+                target_boxes_by_frame.setdefault(int(o["frame"]), []).append((rx, ry, rx + rw, ry + rh))
+
+    # P4-5: Estimate per-shot camera motion when camera mode != "off"
+    camera_records: list[dict[str, Any]] = []
+    camera_summary: dict[str, Any]
+    if args.camera == "off":
+        camera_records = [
+            {
+                "observable": False,
+                "matrix": None,
+                "scale": None,
+                "angleDeg": None,
+                "inlierCount": 0,
+                "totalMatches": 0,
+                "inlierRatio": 0.0,
+                "spatialCoverage": 0.0,
+                "areaCoverage": 0.0,
+                "reprojectionResidualPx": None,
+                "reason": "camera_disabled_by_flag",
+            }
+            for _ in range(frame_count)
+        ]
+        camera_summary = {
+            "mode": "off",
+            "status": "disabled",
+            "validFrames": 0,
+            "totalFrames": frame_count,
+            "validRatio": 0.0,
+            "meanReprojectionResidualPx": None,
+            "maxReprojectionResidualPx": None,
+            "failureReasonCounts": {"camera_disabled_by_flag": frame_count},
+        }
+    else:
+        camera_records, cam_est_summary = estimate_shot_cameras(
+            video_path=video_path,
+            shots=shots,
+            width=width,
+            height=height,
+            target_boxes_by_frame=target_boxes_by_frame,
+        )
+        camera_summary = {"mode": args.camera, **cam_est_summary}
+
+    if args.camera_compare_out:
+        render_camera_side_by_side(video_path, camera_records, os.path.abspath(args.camera_compare_out), fps=effective_fps)
+
+    # Resolve target spaces (world / screen / ambiguous), apply inverse camera for world targets,
+    # and run press & spring curve analysis in the appropriate coordinate frame!
+    target_outputs: dict[str, dict[str, Any]] = {}
+    for model in models:
+        obs_list = raw_obs_by_id[model.id]
+        resolved_space, space_reason = classify_target_space(
+            observations=obs_list,
+            camera_records=camera_records,
+            width=width,
+            height=height,
+            requested_space=model.requested_space,
+        )
+        for o in obs_list:
+            o["space"] = resolved_space
+            f_i = int(o["frame"])
+            cam_rec = camera_records[f_i] if f_i < len(camera_records) else None
+            if (
+                resolved_space == "world"
+                and o["status"] == "tracked"
+                and o["screen"] is not None
+                and cam_rec is not None
+                and cam_rec.get("observable")
+                and cam_rec.get("matrix") is not None
+            ):
+                o["local"] = invert_camera_pose(cam_rec["matrix"], o["screen"], cam_rec.get("angleDeg"))
+            else:
+                o["local"] = None
+
         active_shot = shots[0]
         for s in shots:
             if s["startFrame"] <= model.init_frame <= s["endFrame"]:
@@ -561,8 +651,10 @@ def main() -> int:
         in_shot = [o for o in obs_list if o["status"] != "shot_outside"]
         tracked_in_shot = [o for o in in_shot if o["status"] == "tracked"]
         tracked_all = [o for o in obs_list if o["status"] == "tracked"]
-        press_info = analyze_button_press(obs_list, fps=effective_fps, use_local=False)
-        curves_info = fit_target_curves(obs_list, press_info=press_info, use_local=False)
+
+        use_local_curves = resolved_space == "world" and any(o["local"] is not None for o in tracked_in_shot)
+        press_info = analyze_button_press(obs_list, fps=effective_fps, use_local=use_local_curves)
+        curves_info = fit_target_curves(obs_list, press_info=press_info, use_local=use_local_curves)
 
         total_angle_deg = None
         if model.orientation_observable and len(tracked_in_shot) >= 2:
@@ -577,7 +669,8 @@ def main() -> int:
             "roi": model.roi,
             "rotationOrigin": {"cx": round(model.init_cx, 3), "cy": round(model.init_cy, 3), "mode": "object_center"},
             "requestedSpace": model.requested_space,
-            "resolvedSpace": model.requested_space,
+            "resolvedSpace": resolved_space,
+            "spaceReason": space_reason,
             "activeShotId": active_shot["shotId"],
             "observability": model.observability,
             "summary": {
@@ -599,7 +692,7 @@ def main() -> int:
             "observations": obs_list,
         }
 
-    # Build frame-level timeline entries
+    # Build frame-level timeline entries with camera records
     frame_to_shot = {}
     for s in shots:
         for f in range(s["startFrame"], s["endFrame"] + 1):
@@ -615,7 +708,7 @@ def main() -> int:
                 "shotId": s["shotId"],
                 "sourceTimeMs": round(src_ms, 3),
                 "localTimeMs": round(src_ms - s["sourceStartMs"], 3),
-                "camera": None,  # Populated in P4-5 when camera estimation is enabled
+                "camera": camera_records[f] if f < len(camera_records) else None,
             }
         )
 
@@ -661,13 +754,7 @@ def main() -> int:
         },
         "shots": shots,
         "shotDetector": shot_info,
-        "camera": {
-            "mode": args.camera,
-            "status": "disabled" if args.camera == "off" else "not_estimated_in_p4_3",
-            "validFrames": 0,
-            "totalFrames": frame_count,
-            "validRatio": 0.0,
-        },
+        "camera": camera_summary,
         "frames": frames_meta,
         "targetOrder": [t["id"] for t in targets],
         "targets": target_outputs,
