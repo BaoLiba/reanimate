@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - feat/baoliba-motion-verification
+      - feat/p4-performance-shot-ui-motion
 
 jobs:
   regression:
@@ -48,10 +49,10 @@ jobs:
       - name: Run real browser & Canvas/GL regression
         run: node --test skills/reanimate/scripts/browser.test.mjs
 
-      - name: Install optional OpenCV and run P1 video tracking regression
+      - name: Install optional OpenCV and run P1 video tracking + P4 regression
         run: |
           python -m pip install --quiet opencv-python-headless numpy
-          node --test skills/reanimate/scripts/track-video.test.mjs
+          node --test skills/reanimate/scripts/track-video.test.mjs skills/reanimate/scripts/p4.test.mjs
 
       - name: Verify no lockfile or whitespace regressions
         run: |

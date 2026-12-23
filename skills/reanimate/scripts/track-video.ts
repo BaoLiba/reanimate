@@ -20,6 +20,8 @@ track-video.ts — optional OpenCV single-target motion tracker for videos.
   --min-confidence F      minimum NCC confidence 0..1 to accept tracking, default 0.65 (lower marks unknown)
   --selector CSS          selector label written into track.json, default "#target"
   --prop P                property for easing.ts --series (x|y|cx|cy|dx|dy), default "x"
+  --no-detect-shots       disable P4-1 automatic shot boundary detection
+  --min-shot-frames N     minimum frames between consecutive shot cuts, default 6
   --python BIN            explicit python executable (default: auto-detect python / python3 / py -3)
   --print-series          print [[t_ms, value], ...] JSON directly to stdout
 
@@ -60,6 +62,8 @@ if (a["init-frame"] !== undefined) pyArgs.push("--init-frame", String(a["init-fr
 if (a["min-confidence"] !== undefined) pyArgs.push("--min-confidence", String(a["min-confidence"]));
 if (a.selector) pyArgs.push("--selector", String(a.selector));
 if (a.prop) pyArgs.push("--prop", String(a.prop));
+if (a["no-detect-shots"]) pyArgs.push("--no-detect-shots");
+if (a["min-shot-frames"] !== undefined) pyArgs.push("--min-shot-frames", String(a["min-shot-frames"]));
 if (a["print-series"]) pyArgs.push("--print-series");
 
 try {
