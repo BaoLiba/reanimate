@@ -8,7 +8,7 @@ const HELP = `
 easing.ts — which easing is this?
 
   bun easing.ts --track <track.json> --selector <css> --prop <x|y|w|h|opacity|scale|translateX|translateY|rotate> [--from-ms T --to-ms T]
-  bun easing.ts --series '[[t_ms, value], ...]'
+  bun easing.ts --series '[[t_ms, value], ...]' | <series.json>
   bun easing.ts --track <track.json> --selector <css> --prop y --compare-track <other.json>   # also diffs two tracks
   bun easing.ts --track <gl-track.json> --channel <key> [--compare-track <other gl-track.json> --compare-channel <key>]
                 # a uniform, camera, object or material value from capture.ts --gl (key or its unique ending, e.g. uHover)
@@ -58,7 +58,12 @@ function seriesFromTrack(path: string, selector: string, prop: string, channel?:
   return outS;
 }
 
-let series: [number, number][] = a.series ? JSON.parse(String(a.series)) : seriesFromTrack(String(a.track), String(a.selector), String(a.prop || "y"), a.channel ? String(a.channel) : undefined);
+function loadSeriesArg(raw: string): [number, number][] {
+  const s = raw.trim();
+  return s.startsWith("[") ? JSON.parse(s) : readJson(s);
+}
+
+let series: [number, number][] = a.series ? loadSeriesArg(String(a.series)) : seriesFromTrack(String(a.track), String(a.selector), String(a.prop || "y"), a.channel ? String(a.channel) : undefined);
 const fromMs = num(a["from-ms"], -Infinity), toMs = num(a["to-ms"], Infinity);
 series = series.filter(([t]) => t >= fromMs && t <= toMs);
 if (series.length < 4) { console.log("not enough samples (element missing from track, or window too narrow)"); process.exit(1); }
