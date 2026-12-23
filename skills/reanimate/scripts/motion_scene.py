@@ -55,7 +55,7 @@ from motion_similarity import (  # type: ignore
     prepare_frame_gradients,
     track_target_on_frame,
 )
-from motion_curves import analyze_button_press  # type: ignore
+from motion_curves import analyze_button_press, fit_target_curves  # type: ignore
 
 MOTION_SCENE_SCHEMA = "reanimate.motion-scene.v1"
 
@@ -562,6 +562,7 @@ def main() -> int:
         tracked_in_shot = [o for o in in_shot if o["status"] == "tracked"]
         tracked_all = [o for o in obs_list if o["status"] == "tracked"]
         press_info = analyze_button_press(obs_list, fps=effective_fps, use_local=False)
+        curves_info = fit_target_curves(obs_list, press_info=press_info, use_local=False)
 
         total_angle_deg = None
         if model.orientation_observable and len(tracked_in_shot) >= 2:
@@ -594,7 +595,7 @@ def main() -> int:
                 "totalAngleDeg": total_angle_deg,
             },
             "pressAnalysis": press_info,
-            "curves": None,  # Expanded in P4-4
+            "curves": curves_info,
             "observations": obs_list,
         }
 

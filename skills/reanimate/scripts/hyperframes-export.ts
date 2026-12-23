@@ -24,6 +24,7 @@ import {
   type IndependentUiReference,
   type UiMotionThresholds,
 } from "./ui-motion-eval.ts";
+import { writeMotionSceneHyperframesProject } from "./hyperframes-motion-scene.ts";
 
 export type CheckStatus = "passed" | "failed" | "skipped" | "timeout";
 export type StageExecutionStatus = "passed" | "failed" | "skipped" | "timeout" | "not_run";
@@ -774,6 +775,7 @@ const HELP = `
 hyperframes-export.ts — local HyperFrames HTML + GSAP generator and verification runner (optional P2 / P4 module).
 
   bun hyperframes-export.ts generate --out <project-dir> [options]
+    --motion-scene FILE     auto-generate editable multi-layer GSAP + camera + spring project from P4 motion-scene.json
     --video-track FILE      auto-read resolution, fps, ROI, and jointly fit start/duration/easing from P1 video-track.json
     --ui-motion FILE        auto-generate editable scaleX/scaleY or clip-path/beam animation from P4-2 ui-motion.json
     --timeline-mode MODE    for --ui-motion: shot-local (default, localTimeMs = sourceTimeMs - activeShot.startMs) | full-video
@@ -2551,7 +2553,19 @@ if (import.meta.main) {
   if (cmd === "generate") {
     if (!a.out) usage(HELP);
     const outDir = abs(String(a.out));
-    if (a["ui-motion"]) {
+    if (a["motion-scene"]) {
+      const msFile = abs(String(a["motion-scene"]));
+      const sceneDoc = readJson(msFile);
+      const manifest = writeMotionSceneHyperframesProject(outDir, sceneDoc, {
+        compositionId: String(a.id || "main"),
+        bgColor: a.bg ? String(a.bg) : undefined,
+        amplitudeScale: a["amplitude-scale"] !== undefined ? num(a["amplitude-scale"], 1.0) : 1.0,
+        sourceNote: a["source-note"] ? String(a["source-note"]) : undefined,
+        motionSceneFile: String(a["motion-scene"]),
+        texturedBackground: a["textured-bg"] === "true" ? true : a["textured-bg"] === "false" ? false : undefined,
+      });
+      console.log(JSON.stringify({ out: outDir, html: join(outDir, "index.html"), manifest: join(outDir, "motion-manifest.json"), spec: manifest }, null, 2));
+    } else if (a["ui-motion"]) {
       const uiFile = abs(String(a["ui-motion"]));
       const um = readJson(uiFile);
       const timelineModeRaw = String(a["timeline-mode"] || "shot-local").toLowerCase();
